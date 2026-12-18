@@ -1,0 +1,120 @@
+# mini-task
+
+1 台のマシンで並列に動くコーディングエージェント向けの、依存関係つきタスク管理 CLI です。
+
+- 常駐プロセスなし。コマンドごとに起動して終了します。
+- データは SQLite 1 ファイル。同じリポジトリの worktree はすべて同じファイルを見ます。
+- cgo なしのワンバイナリー（SQLite は pure Go の `modernc.org/sqlite`）。
+
+## ビルド
+
+```bash
+CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o mini-task .
+```
+
+リポジトリを公開していれば、`go install` でも入ります。
+
+```bash
+CGO_ENABLED=0 go install github.com/togana/mini-task@latest
+```
+
+できた `mini-task` を `PATH` の通った場所に置きます。
+
+## 使い始める
+
+```bash
+mini-task init            # DB を作り、AGENTS.md に使い方を追記
+mini-task setup claude    # Claude Code のフックを .claude/settings.json に追加
+```
+
+`AGENTS.md` と `.claude/settings.json` は実行した worktree に書かれます。
+他の worktree でも効かせるにはコミットしてください。DB（`.mini-task/`）は自動で git の管理外になります。
+
+`setup claude` が入れるフックは 2 つです。
+
+| タイミング | コマンド | 役割 |
+| --- | --- | --- |
+| セッション開始 | `mini-task prime --hook` | 手順・担当中のタスク・記憶をコンテキストに入れる |
+| ツール実行のたび | `mini-task heartbeat --quiet` | 担当中のタスクのリースを延長する |
+
+どちらも失敗してもエージェントを止めません。まだ `mini-task init` していないクローンでは、
+セッション開始時に「`mini-task init` を実行してください」と 1 行だけ出ます。
+フックは `PATH` 上の `mini-task` を呼ぶので、使う人全員のマシンにインストールが必要です。
+
+## 基本の流れ
+
+```bash
+mini-task create "スキーマ設計" -p 1
+mini-task create "API 実装" --needs mt-1      # mt-1 が終わるまで着手不可
+mini-task ready                               # いま着手できるもの
+mini-task ready --claim --json                # 先頭を 1 件取る（なければ null）
+mini-task close mt-1 --reason "マージ済み"     # 完了。ブロックが外れたものを表示
+```
+
+エージェントには、セッション開始時に `prime` で次の 2 つの手順が渡ります。
+
+- **普通に依頼したとき**: 依頼をまず `create` でタスクに分け、自分で作ったタスクを `claim <id>` → 作業 → `close` の順に片付け、最後に終わったものと残っているものを報告します。依頼する側が mini-task に触れる必要はありません。ちょっとした質問や小さすぎる変更は記録しません。
+- **「溜まっているタスクを片付けて」と頼んだとき**: `ready --claim` → 作業 → `close` を、取れるものがなくなるまで繰り返します。並列エージェントはこちらで動かします。
+
+## コマンド
+
+| 分類 | コマンド |
+| --- | --- |
+| 準備 | `init` `setup claude` `where` |
+| タスク | `create` `show` `list` `update` `close` `reopen` |
+| 依存 | `dep add <task> <blocker>` `dep rm <task> <blocker>` |
+| 並列 | `ready [--claim]` `claim <id>` `heartbeat [id]` `release <id>` `reclaim` |
+| 記憶 | `remember` `forget` `memories` `prime` |
+
+全コマンドに `--json` と `--actor` が付きます。フラグは引数の前後どちらに置いても構いません。
+各コマンドのフラグは `mini-task <command> -h` で確認できます。
+
+## 時刻
+
+タスクは作成・着手・完了の時刻を持ちます（`--json` では `created_at` `started_at` `closed_at`）。
+
+```bash
+mini-task list                    # 着手中のタスクに「@担当 for 経過時間」を表示
+mini-task list --sort created     # 作成が古い順
+mini-task list --sort started     # 着手が古い順（未着手は最後）
+mini-task show mt-1               # 作成・着手・完了の時刻と、かかった時間
+```
+
+着手時刻は claim のたびに付け直され、`release` や回収で消えます。完了後は残ります。
+
+## 並列実行の仕組み
+
+- **claim は原子的**: 着手できるのは `open` でブロッカーのないタスクだけです。同時に取りに来ても成功するのは 1 体です。
+- **リース**: claim には期限が付きます（既定 30 分、`--ttl` で変更）。
+- **heartbeat**: 期限を延長します。id を省くと自分が持つ全タスクが対象です。`setup claude` はツール実行のたびにこれを呼ぶフックを入れます。
+- **reclaim**: 期限切れから猶予（既定 10 分）を過ぎたタスクを `open` に戻します。`ready` を呼ぶたびに自動で行われるので、タイマーは不要です。
+- 回収されたタスクに `heartbeat <id>` すると失敗し、元の担当に「作業をやめる」よう伝わります。
+
+### actor（誰が作業しているか）
+
+`--actor`、`MINI_TASK_ACTOR`、worktree のディレクトリ名の順で決まります。
+1 エージェント 1 worktree なら自動で別名になります。
+同じ worktree で複数のエージェントを動かす場合は、`MINI_TASK_ACTOR` を個別に設定してください。
+同名でも claim の重複は起きませんが、`heartbeat` と `close` の持ち主チェックが効かなくなります。
+
+## 環境変数
+
+| 変数 | 意味 | 既定 |
+| --- | --- | --- |
+| `MINI_TASK_DIR` | DB を置くディレクトリ | メインのリポジトリ直下の `.mini-task` |
+| `MINI_TASK_ACTOR` | 作業者名 | worktree のディレクトリ名 |
+| `MINI_TASK_TTL` | claim のリース長 | `30m` |
+| `MINI_TASK_GRACE` | 期限切れから回収までの猶予 | `10m` |
+
+git の外では、カレントディレクトリから上に向かって `.mini-task` を探します。
+
+## 入れていないもの
+
+複数マシン間の同期、HTTP バックエンド、外部トラッカー連携、
+コメント、ラベル、親子関係（epic）、ハッシュ ID は入れていません。依存は「先に終わるまで待つ」の 1 種類です。
+
+## テスト
+
+```bash
+go test -race ./...
+```
