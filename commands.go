@@ -1,0 +1,696 @@
+package main
+
+import (
+	"flag"
+	"fmt"
+	"os"
+	"strings"
+	"time"
+)
+
+// ---- output helpers ----
+
+func line(is *Issue) string {
+	s := fmt.Sprintf("%-6s P%d  %-11s  %s", is.ID, is.Priority, is.Status, is.Title)
+	if is.Status == statusInProgress && is.Assignee != "" {
+		s += "  @" + is.Assignee
+		if is.StartedAt != nil {
+			s += " for " + span(time.Since(*is.StartedAt))
+		}
+	}
+	if len(is.BlockedBy) > 0 && is.Status != statusClosed {
+		s += "  (blocked by " + strings.Join(is.BlockedBy, ", ") + ")"
+	}
+	return s
+}
+
+// span prints a duration the way a person would say it: 45s, 12m, 3h05m, 2d4h.
+func span(d time.Duration) string {
+	switch {
+	case d < time.Minute:
+		return fmt.Sprintf("%ds", int(d.Seconds()))
+	case d < time.Hour:
+		return fmt.Sprintf("%dm", int(d.Minutes()))
+	case d < 24*time.Hour:
+		return fmt.Sprintf("%dh%02dm", int(d.Hours()), int(d.Minutes())%60)
+	default:
+		return fmt.Sprintf("%dd%dh", int(d.Hours())/24, int(d.Hours())%24)
+	}
+}
+
+func stamp(t time.Time) string { return t.Local().Format(time.DateTime) }
+
+func printList(issues []*Issue, empty string) {
+	if len(issues) == 0 {
+		fmt.Println(empty)
+		return
+	}
+	for _, is := range issues {
+		fmt.Println(line(is))
+	}
+}
+
+func noteReclaimed(rs []Reclaimed) {
+	for _, r := range rs {
+		fmt.Fprintf(os.Stderr, "reclaimed %s from %q (lease expired %s)\n", r.ID, r.PreviousOwner, r.LeaseExpiredAt.Local().Format("15:04:05"))
+	}
+}
+
+// refList is a repeatable, comma-separated list of task ids.
+type refList []int64
+
+func (r *refList) String() string { return "" }
+func (r *refList) Set(v string) error {
+	for _, part := range strings.Split(v, ",") {
+		n, err := parseRef(part)
+		if err != nil {
+			return err
+		}
+		*r = append(*r, n)
+	}
+	return nil
+}
+
+// ---- tasks ----
+
+func cmdCreate(args []string) error {
+	o := newOpts("create", "<title>")
+	var prio int
+	var desc string
+	var needs refList
+	o.fs.IntVar(&prio, "p", 2, "priority, 0 (critical) to 4 (backlog)")
+	o.fs.StringVar(&desc, "d", "", "description")
+	o.fs.Var(&needs, "needs", "task this one must wait for (repeatable, or comma-separated)")
+	pos, err := o.parse(args)
+	if err != nil {
+		return err
+	}
+	if len(pos) == 0 {
+		return o.fail("a title is required")
+	}
+	s, err := openStore()
+	if err != nil {
+		return err
+	}
+	defer s.Close()
+	is, err := s.Create(strings.Join(pos, " "), desc, prio, needs)
+	if err != nil {
+		return err
+	}
+	return o.emit(is, func() { fmt.Println("created", line(is)) })
+}
+
+func cmdShow(args []string) error {
+	o := newOpts("show", "<id>")
+	pos, err := o.parse(args)
+	if err != nil {
+		return err
+	}
+	id, err := o.one(pos)
+	if err != nil {
+		return err
+	}
+	s, err := openStore()
+	if err != nil {
+		return err
+	}
+	defer s.Close()
+	d, err := s.Get(id)
+	if err != nil {
+		return err
+	}
+	return o.emit(d, func() {
+		fmt.Println(line(d.Issue))
+		if d.Description != "" {
+			fmt.Println("\n" + d.Description)
+		}
+		fmt.Println("\ncreated:", stamp(d.CreatedAt))
+		if d.StartedAt != nil {
+			end := time.Now()
+			if d.ClosedAt != nil {
+				end = *d.ClosedAt
+			}
+			fmt.Printf("started: %s by %s (%s)\n", stamp(*d.StartedAt), d.Assignee, span(end.Sub(*d.StartedAt)))
+		}
+		if d.LeaseExpiresAt != nil {
+			fmt.Println("lease:   until", stamp(*d.LeaseExpiresAt))
+		}
+		if d.ClosedAt != nil {
+			fmt.Println("closed: ", stamp(*d.ClosedAt), d.CloseReason)
+		}
+		for _, r := range d.DependsOn {
+			fmt.Printf("\nwaits for  %-6s %-11s %s", r.ID, r.Status, r.Title)
+		}
+		for _, r := range d.Blocks {
+			fmt.Printf("\nblocks     %-6s %-11s %s", r.ID, r.Status, r.Title)
+		}
+		if len(d.DependsOn)+len(d.Blocks) > 0 {
+			fmt.Println()
+		}
+	})
+}
+
+func cmdList(args []string) error {
+	o := newOpts("list", "")
+	var f ListFilter
+	var mine bool
+	o.fs.StringVar(&f.Status, "status", "", "only this status: open, in_progress or closed")
+	o.fs.StringVar(&f.Assignee, "assignee", "", "only tasks held by this actor")
+	o.fs.BoolVar(&mine, "mine", false, "only tasks held by you")
+	o.fs.BoolVar(&f.All, "all", false, "include closed tasks")
+	o.fs.StringVar(&f.Sort, "sort", "", "order by priority (default), created, started or closed; times oldest first")
+	if _, err := o.parse(args); err != nil {
+		return err
+	}
+	switch f.Status {
+	case "", statusOpen, statusInProgress, statusClosed:
+	default:
+		return o.fail("unknown status %q", f.Status)
+	}
+	if mine {
+		f.Assignee = o.who()
+	}
+	s, err := openStore()
+	if err != nil {
+		return err
+	}
+	defer s.Close()
+	issues, err := s.List(f)
+	if err != nil {
+		return err
+	}
+	return o.emit(issues, func() { printList(issues, "No tasks.") })
+}
+
+func cmdUpdate(args []string) error {
+	o := newOpts("update", "<id>")
+	var title, desc string
+	var prio int
+	o.fs.StringVar(&title, "title", "", "new title")
+	o.fs.StringVar(&desc, "d", "", "new description")
+	o.fs.IntVar(&prio, "p", 0, "new priority, 0 (critical) to 4 (backlog)")
+	pos, err := o.parse(args)
+	if err != nil {
+		return err
+	}
+	id, err := o.one(pos)
+	if err != nil {
+		return err
+	}
+	var c Changes
+	set := map[string]bool{}
+	o.fs.Visit(func(f *flag.Flag) { set[f.Name] = true })
+	if set["title"] {
+		c.Title = &title
+	}
+	if set["d"] {
+		c.Description = &desc
+	}
+	if set["p"] {
+		c.Priority = &prio
+	}
+	if c.Title == nil && c.Description == nil && c.Priority == nil {
+		return o.fail("nothing to change: pass --title, -d or -p")
+	}
+	s, err := openStore()
+	if err != nil {
+		return err
+	}
+	defer s.Close()
+	is, err := s.Update(id, c)
+	if err != nil {
+		return err
+	}
+	return o.emit(is, func() { fmt.Println("updated", line(is)) })
+}
+
+func cmdClose(args []string) error {
+	o := newOpts("close", "<id>")
+	var reason string
+	var force bool
+	o.fs.StringVar(&reason, "reason", "", "what was done")
+	o.fs.BoolVar(&force, "force", false, "close even if another actor holds the task")
+	pos, err := o.parse(args)
+	if err != nil {
+		return err
+	}
+	id, err := o.one(pos)
+	if err != nil {
+		return err
+	}
+	s, err := openStore()
+	if err != nil {
+		return err
+	}
+	defer s.Close()
+	is, unblocked, err := s.CloseIssue(id, o.who(), reason, force)
+	if err != nil {
+		return err
+	}
+	out := struct {
+		*Issue
+		Unblocked []*Issue `json:"unblocked"`
+	}{is, unblocked}
+	return o.emit(out, func() {
+		fmt.Println("closed", line(is))
+		for _, u := range unblocked {
+			fmt.Println("now ready:", line(u))
+		}
+	})
+}
+
+func cmdReopen(args []string) error {
+	o := newOpts("reopen", "<id>")
+	pos, err := o.parse(args)
+	if err != nil {
+		return err
+	}
+	id, err := o.one(pos)
+	if err != nil {
+		return err
+	}
+	s, err := openStore()
+	if err != nil {
+		return err
+	}
+	defer s.Close()
+	is, err := s.Reopen(id)
+	if err != nil {
+		return err
+	}
+	return o.emit(is, func() { fmt.Println("reopened", line(is)) })
+}
+
+func cmdDep(args []string) error {
+	o := newOpts("dep", "add|rm <task> <blocker>")
+	pos, err := o.parse(args)
+	if err != nil {
+		return err
+	}
+	if len(pos) != 3 || (pos[0] != "add" && pos[0] != "rm") {
+		return o.fail("expected: add|rm <task> <blocker>")
+	}
+	task, err := parseRef(pos[1])
+	if err != nil {
+		return err
+	}
+	blocker, err := parseRef(pos[2])
+	if err != nil {
+		return err
+	}
+	s, err := openStore()
+	if err != nil {
+		return err
+	}
+	defer s.Close()
+	if pos[0] == "add" {
+		err = s.AddDep(task, blocker)
+	} else {
+		err = s.RemoveDep(task, blocker)
+	}
+	if err != nil {
+		return err
+	}
+	out := map[string]string{"action": pos[0], "task": ref(task), "blocker": ref(blocker)}
+	return o.emit(out, func() {
+		if pos[0] == "add" {
+			fmt.Printf("%s now waits for %s\n", ref(task), ref(blocker))
+		} else {
+			fmt.Printf("%s no longer waits for %s\n", ref(task), ref(blocker))
+		}
+	})
+}
+
+// ---- ready work, claims and leases ----
+
+func cmdReady(args []string) error {
+	o := newOpts("ready", "")
+	var claim bool
+	var ttl time.Duration
+	var limit int
+	o.fs.BoolVar(&claim, "claim", false, "claim the first ready task instead of listing")
+	o.fs.DurationVar(&ttl, "ttl", defaultTTL(), "lease length when claiming")
+	o.fs.IntVar(&limit, "limit", 0, "list at most this many tasks (0 = all)")
+	if _, err := o.parse(args); err != nil {
+		return err
+	}
+	if ttl <= 0 {
+		return o.fail("--ttl must be positive")
+	}
+	s, err := openStore()
+	if err != nil {
+		return err
+	}
+	defer s.Close()
+	if claim {
+		is, reclaimed, err := s.ClaimNext(o.who(), ttl, defaultGrace())
+		if err != nil {
+			return err
+		}
+		noteReclaimed(reclaimed)
+		// JSON: the claimed task, or null when nothing is ready.
+		return o.emit(is, func() {
+			if is == nil {
+				fmt.Println("No ready tasks.")
+				return
+			}
+			fmt.Println("claimed", line(is))
+		})
+	}
+	issues, reclaimed, err := s.Ready(defaultGrace())
+	if err != nil {
+		return err
+	}
+	noteReclaimed(reclaimed)
+	if limit > 0 && len(issues) > limit {
+		issues = issues[:limit]
+	}
+	return o.emit(issues, func() { printList(issues, "No ready tasks.") })
+}
+
+func cmdClaim(args []string) error {
+	o := newOpts("claim", "<id>")
+	var ttl time.Duration
+	o.fs.DurationVar(&ttl, "ttl", defaultTTL(), "lease length")
+	pos, err := o.parse(args)
+	if err != nil {
+		return err
+	}
+	id, err := o.one(pos)
+	if err != nil {
+		return err
+	}
+	if ttl <= 0 {
+		return o.fail("--ttl must be positive")
+	}
+	s, err := openStore()
+	if err != nil {
+		return err
+	}
+	defer s.Close()
+	is, err := s.Claim(id, o.who(), ttl)
+	if err != nil {
+		return err
+	}
+	return o.emit(is, func() { fmt.Println("claimed", line(is)) })
+}
+
+func cmdHeartbeat(args []string) error {
+	o := newOpts("heartbeat", "[id]")
+	var ttl time.Duration
+	var quiet bool
+	o.fs.DurationVar(&ttl, "ttl", 0, "new lease length (default: the length the claim was made with)")
+	o.fs.BoolVar(&quiet, "quiet", false, "print nothing; without an id, also never fail (for hooks)")
+	pos, err := o.parse(args)
+	if err != nil {
+		return err
+	}
+	var id int64
+	switch len(pos) {
+	case 0:
+	case 1:
+		if id, err = parseRef(pos[0]); err != nil {
+			return err
+		}
+	default:
+		return o.fail("expected at most one task id")
+	}
+	if ttl < 0 {
+		return o.fail("--ttl must be positive")
+	}
+	hookMode := quiet && id == 0
+	s, err := openStore()
+	if err != nil {
+		if hookMode {
+			return nil
+		}
+		return err
+	}
+	defer s.Close()
+	held, err := s.Heartbeat(o.who(), id, ttl)
+	if err != nil {
+		if hookMode {
+			return nil
+		}
+		return err
+	}
+	if quiet {
+		return nil
+	}
+	return o.emit(held, func() {
+		if len(held) == 0 {
+			fmt.Println("You hold no tasks.")
+			return
+		}
+		for _, is := range held {
+			fmt.Printf("%s lease extended to %s\n", is.ID, is.LeaseExpiresAt.Local().Format("15:04:05"))
+		}
+	})
+}
+
+func cmdRelease(args []string) error {
+	o := newOpts("release", "<id>")
+	var force bool
+	o.fs.BoolVar(&force, "force", false, "release even if another actor holds the task")
+	pos, err := o.parse(args)
+	if err != nil {
+		return err
+	}
+	id, err := o.one(pos)
+	if err != nil {
+		return err
+	}
+	s, err := openStore()
+	if err != nil {
+		return err
+	}
+	defer s.Close()
+	is, err := s.Release(id, o.who(), force)
+	if err != nil {
+		return err
+	}
+	return o.emit(is, func() { fmt.Println("released", line(is)) })
+}
+
+func cmdReclaim(args []string) error {
+	o := newOpts("reclaim", "")
+	var grace time.Duration
+	o.fs.DurationVar(&grace, "older-than", defaultGrace(), "only leases that expired at least this long ago")
+	if _, err := o.parse(args); err != nil {
+		return err
+	}
+	if grace < 0 {
+		return o.fail("--older-than must not be negative")
+	}
+	s, err := openStore()
+	if err != nil {
+		return err
+	}
+	defer s.Close()
+	reclaimed, err := s.Reclaim(grace)
+	if err != nil {
+		return err
+	}
+	return o.emit(reclaimed, func() {
+		if len(reclaimed) == 0 {
+			fmt.Println("Nothing to reclaim.")
+			return
+		}
+		for _, r := range reclaimed {
+			fmt.Printf("reclaimed %s from %q: %s\n", r.ID, r.PreviousOwner, r.Title)
+		}
+	})
+}
+
+// ---- memories ----
+
+func cmdRemember(args []string) error {
+	o := newOpts("remember", "<text>")
+	var key string
+	o.fs.StringVar(&key, "key", "", "name for this memory; remembering the same key again replaces it")
+	pos, err := o.parse(args)
+	if err != nil {
+		return err
+	}
+	if len(pos) == 0 {
+		return o.fail("text is required")
+	}
+	s, err := openStore()
+	if err != nil {
+		return err
+	}
+	defer s.Close()
+	m, err := s.Remember(key, strings.Join(pos, " "))
+	if err != nil {
+		return err
+	}
+	return o.emit(m, func() { fmt.Printf("remembered #%d\n", m.ID) })
+}
+
+func cmdForget(args []string) error {
+	o := newOpts("forget", "<key|number>")
+	pos, err := o.parse(args)
+	if err != nil {
+		return err
+	}
+	if len(pos) != 1 {
+		return o.fail("expected one memory key or number")
+	}
+	s, err := openStore()
+	if err != nil {
+		return err
+	}
+	defer s.Close()
+	if err := s.Forget(pos[0]); err != nil {
+		return err
+	}
+	return o.emit(map[string]string{"forgot": pos[0]}, func() { fmt.Println("forgot", pos[0]) })
+}
+
+func memoryLine(m Memory) string {
+	if m.Key != "" {
+		return fmt.Sprintf("#%d [%s] %s", m.ID, m.Key, m.Text)
+	}
+	return fmt.Sprintf("#%d %s", m.ID, m.Text)
+}
+
+func cmdMemories(args []string) error {
+	o := newOpts("memories", "")
+	if _, err := o.parse(args); err != nil {
+		return err
+	}
+	s, err := openStore()
+	if err != nil {
+		return err
+	}
+	defer s.Close()
+	ms, err := s.Memories()
+	if err != nil {
+		return err
+	}
+	return o.emit(ms, func() {
+		if len(ms) == 0 {
+			fmt.Println("No memories.")
+			return
+		}
+		for _, m := range ms {
+			fmt.Println(memoryLine(m))
+		}
+	})
+}
+
+// ---- prime ----
+
+const workflow = `# mini-task
+
+This project tracks work with mini-task, shared by every agent working on it in parallel.
+You are %q.
+
+## When the user asks you to do something
+
+Record the request in mini-task before you start, even when the user does not mention it:
+
+1. Split it into tasks: mini-task create "title" [-p 0-4] [-d "details"] [--needs <id>]
+   Use --needs when a task must wait for another. Something done in one step is one task.
+2. Take your tasks in order: mini-task claim <id>
+   A task waiting for another of yours can be claimed once you close that one.
+   If another agent already holds one, leave it to them.
+3. When a task is done: mini-task close <id> --reason "what was done"
+4. At the end, tell the user what you closed and what is still open.
+
+Only for a quick question or a change too small to track, skip this and just answer.
+
+## When asked to work through queued tasks
+
+1. mini-task ready --claim --json       take the next unblocked task ("null" = none left: stop)
+2. Do the work for that task only.
+3. mini-task close <id> --reason "..."  this may unblock other tasks
+4. Go back to 1.
+
+## Rules
+
+- Work only on tasks you claimed. Other agents work in parallel on the others.
+- Your harness's own todo or plan list is fine for progress within a turn. mini-task is the
+  record that outlives the session and that other agents see. Do not keep task lists in markdown files.
+- If "mini-task heartbeat <id>" fails, the task was taken back from you: stop working on it.
+- Cannot finish? "mini-task release <id>" gives it back for someone else.
+- Found extra work? mini-task create "title" [-p 0-4] [-d "details"] [--needs <id>]
+  and "mini-task dep add <task> <blocker>" when one must wait for another.
+- Learned a durable project fact? mini-task remember "..."
+- Look around: mini-task list, mini-task show <id>. Add --json to any command.
+`
+
+func cmdPrime(args []string) error {
+	o := newOpts("prime", "")
+	var hook bool
+	o.fs.BoolVar(&hook, "hook", false, "for a session-start hook: without a database, print a hint and succeed")
+	if _, err := o.parse(args); err != nil {
+		return err
+	}
+	s, err := openStore()
+	if err != nil {
+		// A clone of a project that uses mini-task gets the hook with the
+		// committed settings, but not the database, which is never committed.
+		if hook {
+			fmt.Println("This project uses mini-task, but this checkout has no task database yet. Run 'mini-task init' to create one.")
+			return nil
+		}
+		return err
+	}
+	defer s.Close()
+	actor := o.who()
+	mine, err := s.List(ListFilter{Status: statusInProgress, Assignee: actor})
+	if err != nil {
+		return err
+	}
+	ms, err := s.Memories()
+	if err != nil {
+		return err
+	}
+	st, err := s.Stats()
+	if err != nil {
+		return err
+	}
+	out := struct {
+		Actor      string   `json:"actor"`
+		InProgress []*Issue `json:"in_progress"`
+		Memories   []Memory `json:"memories"`
+		Stats      Stats    `json:"stats"`
+	}{actor, mine, ms, st}
+	return o.emit(out, func() {
+		fmt.Printf(workflow, actor)
+		fmt.Println("\n## Your claimed tasks")
+		fmt.Println()
+		printList(mine, "None. Claim one with: mini-task ready --claim --json")
+		fmt.Println("\n## Project memories")
+		fmt.Println()
+		if len(ms) == 0 {
+			fmt.Println("None yet.")
+		}
+		for _, m := range ms {
+			fmt.Println("- " + memoryLine(m))
+		}
+		fmt.Printf("\n## Status\n\n%d ready, %d blocked, %d in progress, %d closed\n", st.Ready, st.Blocked, st.InProgress, st.Closed)
+	})
+}
+
+func cmdWhere(args []string) error {
+	o := newOpts("where", "")
+	if _, err := o.parse(args); err != nil {
+		return err
+	}
+	dir, err := dataDir()
+	if err != nil {
+		return err
+	}
+	path := dir + string(os.PathSeparator) + dbName
+	_, statErr := os.Stat(path)
+	out := map[string]any{"database": path, "initialized": statErr == nil, "actor": o.who()}
+	return o.emit(out, func() {
+		fmt.Println("database:", path)
+		if statErr != nil {
+			fmt.Println("          (not created yet: run 'mini-task init')")
+		}
+		fmt.Println("actor:   ", o.who())
+	})
+}
