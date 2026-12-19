@@ -8,8 +8,6 @@ import (
 	"time"
 )
 
-// ---- output helpers ----
-
 func line(is *Issue) string {
 	s := fmt.Sprintf("%-6s P%d  %-11s  %s", is.ID, is.Priority, is.Status, is.Title)
 	if is.Status == statusInProgress && is.Assignee != "" {
@@ -24,7 +22,6 @@ func line(is *Issue) string {
 	return s
 }
 
-// span prints a duration the way a person would say it: 45s, 12m, 3h05m, 2d4h.
 func span(d time.Duration) string {
 	switch {
 	case d < time.Minute:
@@ -56,7 +53,6 @@ func noteReclaimed(rs []Reclaimed) {
 	}
 }
 
-// refList is a repeatable, comma-separated list of task ids.
 type refList []int64
 
 func (r *refList) String() string { return "" }
@@ -70,8 +66,6 @@ func (r *refList) Set(v string) error {
 	}
 	return nil
 }
-
-// ---- tasks ----
 
 func cmdCreate(args []string) error {
 	o := newOpts("create", "<title>")
@@ -102,11 +96,7 @@ func cmdCreate(args []string) error {
 
 func cmdShow(args []string) error {
 	o := newOpts("show", "<id>")
-	pos, err := o.parse(args)
-	if err != nil {
-		return err
-	}
-	id, err := o.one(pos)
+	id, err := o.parseID(args)
 	if err != nil {
 		return err
 	}
@@ -189,11 +179,7 @@ func cmdUpdate(args []string) error {
 	o.fs.StringVar(&title, "title", "", "new title")
 	o.fs.StringVar(&desc, "d", "", "new description")
 	o.fs.IntVar(&prio, "p", 0, "new priority, 0 (critical) to 4 (backlog)")
-	pos, err := o.parse(args)
-	if err != nil {
-		return err
-	}
-	id, err := o.one(pos)
+	id, err := o.parseID(args)
 	if err != nil {
 		return err
 	}
@@ -230,11 +216,7 @@ func cmdClose(args []string) error {
 	var force bool
 	o.fs.StringVar(&reason, "reason", "", "what was done")
 	o.fs.BoolVar(&force, "force", false, "close even if another actor holds the task")
-	pos, err := o.parse(args)
-	if err != nil {
-		return err
-	}
-	id, err := o.one(pos)
+	id, err := o.parseID(args)
 	if err != nil {
 		return err
 	}
@@ -261,11 +243,7 @@ func cmdClose(args []string) error {
 
 func cmdReopen(args []string) error {
 	o := newOpts("reopen", "<id>")
-	pos, err := o.parse(args)
-	if err != nil {
-		return err
-	}
-	id, err := o.one(pos)
+	id, err := o.parseID(args)
 	if err != nil {
 		return err
 	}
@@ -321,8 +299,6 @@ func cmdDep(args []string) error {
 	})
 }
 
-// ---- ready work, claims and leases ----
-
 func cmdReady(args []string) error {
 	o := newOpts("ready", "")
 	var claim bool
@@ -372,11 +348,7 @@ func cmdClaim(args []string) error {
 	o := newOpts("claim", "<id>")
 	var ttl time.Duration
 	o.fs.DurationVar(&ttl, "ttl", defaultTTL(), "lease length")
-	pos, err := o.parse(args)
-	if err != nil {
-		return err
-	}
-	id, err := o.one(pos)
+	id, err := o.parseID(args)
 	if err != nil {
 		return err
 	}
@@ -452,11 +424,7 @@ func cmdRelease(args []string) error {
 	o := newOpts("release", "<id>")
 	var force bool
 	o.fs.BoolVar(&force, "force", false, "release even if another actor holds the task")
-	pos, err := o.parse(args)
-	if err != nil {
-		return err
-	}
-	id, err := o.one(pos)
+	id, err := o.parseID(args)
 	if err != nil {
 		return err
 	}
@@ -501,8 +469,6 @@ func cmdReclaim(args []string) error {
 		}
 	})
 }
-
-// ---- memories ----
 
 func cmdRemember(args []string) error {
 	o := newOpts("remember", "<text>")
@@ -578,8 +544,6 @@ func cmdMemories(args []string) error {
 		}
 	})
 }
-
-// ---- prime ----
 
 const workflow = `# mini-task
 
@@ -679,11 +643,10 @@ func cmdWhere(args []string) error {
 	if _, err := o.parse(args); err != nil {
 		return err
 	}
-	dir, err := dataDir()
+	path, err := dbPath()
 	if err != nil {
 		return err
 	}
-	path := dir + string(os.PathSeparator) + dbName
 	_, statErr := os.Stat(path)
 	out := map[string]any{"database": path, "initialized": statErr == nil, "actor": o.who()}
 	return o.emit(out, func() {

@@ -1,7 +1,6 @@
 package main
 
 import (
-	"database/sql"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -192,7 +191,6 @@ func TestLeaseExpiryAndReclaim(t *testing.T) {
 	}
 	firstStart := now
 
-	// Heartbeats keep the lease alive well past the original expiry.
 	for i := 0; i < 5; i++ {
 		now = now.Add(20 * time.Minute)
 		if _, err := s.Heartbeat("w1", 0, 0); err != nil {
@@ -203,7 +201,6 @@ func TestLeaseExpiryAndReclaim(t *testing.T) {
 		}
 	}
 
-	// The worker dies. Inside the grace window nothing happens yet.
 	now = now.Add(ttl + grace - time.Second)
 	if got, _ := s.Reclaim(grace); len(got) != 0 {
 		t.Fatalf("reclaimed inside the grace window: %+v", got)
@@ -222,14 +219,12 @@ func TestLeaseExpiryAndReclaim(t *testing.T) {
 	if !next.StartedAt.Equal(now) || next.StartedAt.Equal(firstStart) {
 		t.Fatalf("started_at = %v, want the time of the new claim %v", next.StartedAt, now)
 	}
-	// Closing keeps the start time, so the time spent stays readable.
 	now = now.Add(25 * time.Minute)
 	done, _, err := s.CloseIssue(is.num, "w2", "done", false)
 	if err != nil || done.ClosedAt.Sub(*done.StartedAt) != 25*time.Minute {
 		t.Fatalf("closed %+v, %v; want 25m between start and close", done, err)
 	}
 
-	// The old owner learns it lost the task.
 	if _, err := s.Heartbeat("w1", is.num, 0); err == nil || !strings.Contains(err.Error(), "stop working") {
 		t.Fatalf("stale owner heartbeat: err = %v, want a stop message", err)
 	}
@@ -311,9 +306,9 @@ func TestListSortByTime(t *testing.T) {
 	s.Claim(high.num, "w1", ttl)
 
 	for sort, want := range map[string]string{
-		"":        "mt-2,mt-1", // in progress first
+		"":        "mt-2,mt-1",
 		"created": "mt-1,mt-2",
-		"started": "mt-2,mt-1", // never-started tasks last
+		"started": "mt-2,mt-1",
 	} {
 		got, err := s.List(ListFilter{Sort: sort})
 		if err != nil || ids(got) != want {
@@ -324,42 +319,6 @@ func TestListSortByTime(t *testing.T) {
 		t.Error("unknown sort accepted")
 	}
 	_ = low
-}
-
-// A database made by the first release (schema 1, no started_at) must open
-// and keep its tasks.
-func TestMigrateFromSchema1(t *testing.T) {
-	path := filepath.Join(t.TempDir(), dbName)
-	db, err := sql.Open("sqlite", path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	v1 := strings.Replace(schema, "\tstarted_at       INTEGER,\n", "", 1)
-	v1 = strings.Replace(v1, "PRAGMA user_version = 2;", "PRAGMA user_version = 1;", 1)
-	if v1 == schema {
-		t.Fatal("could not derive the schema 1 DDL")
-	}
-	if _, err := db.Exec(v1 + "INSERT INTO issues (title, created_at, updated_at) VALUES ('old task', 1, 1);"); err != nil {
-		t.Fatal(err)
-	}
-	db.Close()
-
-	for i := 0; i < 2; i++ { // the second open must be a no-op
-		s, err := OpenStore(path)
-		if err != nil {
-			t.Fatal(err)
-		}
-		is, err := s.Claim(1, "w1", ttl)
-		if i == 0 && (err != nil || is.StartedAt == nil || is.Title != "old task") {
-			t.Fatalf("claim after migration = %+v, %v", is, err)
-		}
-		var v int
-		s.db.QueryRow("PRAGMA user_version").Scan(&v)
-		if v != schemaVersion {
-			t.Fatalf("user_version = %d, want %d", v, schemaVersion)
-		}
-		s.Close()
-	}
 }
 
 func TestMemories(t *testing.T) {
@@ -423,24 +382,6 @@ func TestSetupClaudeKeepsSettingsAndIsIdempotent(t *testing.T) {
 	}
 	if data, _ := os.ReadFile(bad); string(data) != "{not json" {
 		t.Fatal("invalid settings file was modified")
-	}
-}
-
-// Settings from 0.1.0 carry a plain "mini-task prime" hook; setup upgrades it
-// instead of adding a second session-start hook.
-func TestSetupClaudeUpgradesOldPrimeHook(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "settings.json")
-	os.WriteFile(path, []byte(`{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"mini-task prime"}]}],"PostToolUse":[{"matcher":"*","hooks":[{"type":"command","command":"mini-task heartbeat --quiet"}]}]}}`), 0o644)
-	added, err := setupClaude(path)
-	if err != nil || len(added) != 1 {
-		t.Fatalf("added %v, %v; want the one upgraded hook", added, err)
-	}
-	data, _ := os.ReadFile(path)
-	if strings.Count(string(data), "mini-task prime") != 1 || !strings.Contains(string(data), primeHook) {
-		t.Fatalf("want exactly one prime hook, the new one:\n%s", data)
-	}
-	if again, _ := setupClaude(path); len(again) != 0 {
-		t.Fatalf("second run changed %v", again)
 	}
 }
 

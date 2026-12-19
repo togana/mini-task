@@ -1,6 +1,3 @@
-// mini-task is a small dependency-aware task tracker for coding agents that
-// run in parallel on one machine. It is a plain CLI over one SQLite file:
-// nothing stays running between commands.
 package main
 
 import (
@@ -21,38 +18,33 @@ const (
 	dbName  = "tasks.db"
 )
 
-// errUsage means the flag package already printed what was wrong.
-var errUsage = errors.New("usage")
+var errUsageShown = errors.New("usage")
 
 type command struct {
 	name, args, summary string
 	run                 func(args []string) error
 }
 
-var commands []command
-
-func init() {
-	commands = []command{
-		{"init", "", "create the task database for this project", cmdInit},
-		{"setup", "claude", "install agent hooks (prime at session start, heartbeat while working)", cmdSetup},
-		{"prime", "", "print the workflow, your claimed tasks and project memories", cmdPrime},
-		{"create", "<title>", "add a task", cmdCreate},
-		{"show", "<id>", "show one task with its dependencies", cmdShow},
-		{"list", "", "list tasks (closed ones with --all)", cmdList},
-		{"update", "<id>", "change title, description or priority", cmdUpdate},
-		{"close", "<id>", "mark a task done", cmdClose},
-		{"reopen", "<id>", "reopen a closed task", cmdReopen},
-		{"dep", "add|rm <task> <blocker>", "make <task> wait for <blocker>", cmdDep},
-		{"ready", "", "list tasks nothing blocks; --claim takes the first one", cmdReady},
-		{"claim", "<id>", "take one specific task", cmdClaim},
-		{"heartbeat", "[id]", "keep your claims alive", cmdHeartbeat},
-		{"release", "<id>", "give a claimed task back", cmdRelease},
-		{"reclaim", "", "take back tasks whose worker stopped heartbeating", cmdReclaim},
-		{"remember", "<text>", "store a durable project fact", cmdRemember},
-		{"forget", "<key|number>", "delete a memory", cmdForget},
-		{"memories", "", "list memories", cmdMemories},
-		{"where", "", "show which database and actor are in effect", cmdWhere},
-	}
+var commands = []command{
+	{"init", "", "create the task database for this project", cmdInit},
+	{"setup", "claude", "install agent hooks (prime at session start, heartbeat while working)", cmdSetup},
+	{"prime", "", "print the workflow, your claimed tasks and project memories", cmdPrime},
+	{"create", "<title>", "add a task", cmdCreate},
+	{"show", "<id>", "show one task with its dependencies", cmdShow},
+	{"list", "", "list tasks (closed ones with --all)", cmdList},
+	{"update", "<id>", "change title, description or priority", cmdUpdate},
+	{"close", "<id>", "mark a task done", cmdClose},
+	{"reopen", "<id>", "reopen a closed task", cmdReopen},
+	{"dep", "add|rm <task> <blocker>", "make <task> wait for <blocker>", cmdDep},
+	{"ready", "", "list tasks nothing blocks; --claim takes the first one", cmdReady},
+	{"claim", "<id>", "take one specific task", cmdClaim},
+	{"heartbeat", "[id]", "keep your claims alive", cmdHeartbeat},
+	{"release", "<id>", "give a claimed task back", cmdRelease},
+	{"reclaim", "", "take back tasks whose worker stopped heartbeating", cmdReclaim},
+	{"remember", "<text>", "store a durable project fact", cmdRemember},
+	{"forget", "<key|number>", "delete a memory", cmdForget},
+	{"memories", "", "list memories", cmdMemories},
+	{"where", "", "show which database and actor are in effect", cmdWhere},
 }
 
 func main() { os.Exit(run(os.Args[1:])) }
@@ -78,7 +70,7 @@ func run(args []string) int {
 		switch {
 		case err == nil, errors.Is(err, flag.ErrHelp):
 			return 0
-		case errors.Is(err, errUsage):
+		case errors.Is(err, errUsageShown):
 			return 2
 		default:
 			fmt.Fprintln(os.Stderr, "mini-task:", err)
@@ -104,8 +96,6 @@ func usage(w io.Writer) {
 	fmt.Fprintln(w, "  MINI_TASK_TTL    lease length of a claim (default 30m)")
 	fmt.Fprintln(w, "  MINI_TASK_GRACE  how long after expiry a lease is taken back (default 10m)")
 }
-
-// ---- flags ----
 
 type opts struct {
 	fs    *flag.FlagSet
@@ -140,7 +130,7 @@ func (o *opts) parse(args []string) ([]string, error) {
 			if errors.Is(err, flag.ErrHelp) {
 				return nil, err
 			}
-			return nil, errUsage
+			return nil, errUsageShown
 		}
 		if o.fs.NArg() == 0 {
 			break
@@ -154,20 +144,20 @@ func (o *opts) parse(args []string) ([]string, error) {
 func (o *opts) fail(format string, a ...any) error {
 	fmt.Fprintf(os.Stderr, "mini-task %s: %s\n", o.name, fmt.Sprintf(format, a...))
 	o.fs.Usage()
-	return errUsage
+	return errUsageShown
 }
 
-// one returns the single task id a command expects.
-func (o *opts) one(pos []string) (int64, error) {
+func (o *opts) parseID(args []string) (int64, error) {
+	pos, err := o.parse(args)
+	if err != nil {
+		return 0, err
+	}
 	if len(pos) != 1 {
 		return 0, o.fail("expected exactly one task id")
 	}
 	return parseRef(pos[0])
 }
 
-func (o *opts) who() string { return resolveActor(o.actor) }
-
-// emit prints v as JSON, or calls human for the plain-text form.
 func (o *opts) emit(v any, human func()) error {
 	if !o.json {
 		human()
@@ -178,8 +168,6 @@ func (o *opts) emit(v any, human func()) error {
 	return enc.Encode(v)
 }
 
-// ---- environment ----
-
 func gitOutput(args ...string) (string, bool) {
 	out, err := exec.Command("git", args...).Output()
 	if err != nil {
@@ -188,8 +176,6 @@ func gitOutput(args ...string) (string, bool) {
 	return strings.TrimSpace(string(out)), true
 }
 
-// worktreeRoot is the top of the checkout the command runs in, or the current
-// directory outside git.
 func worktreeRoot() (string, error) {
 	if top, ok := gitOutput("rev-parse", "--show-toplevel"); ok && top != "" {
 		return top, nil
@@ -226,23 +212,27 @@ func dataDir() (string, error) {
 	}
 }
 
-func openStore() (*Store, error) {
+func dbPath() (string, error) {
 	dir, err := dataDir()
+	return filepath.Join(dir, dbName), err
+}
+
+func openStore() (*Store, error) {
+	path, err := dbPath()
 	if err != nil {
 		return nil, err
 	}
-	path := filepath.Join(dir, dbName)
 	if _, err := os.Stat(path); err != nil {
 		return nil, fmt.Errorf("no task database at %s: run 'mini-task init' first", path)
 	}
 	return OpenStore(path)
 }
 
-// resolveActor names the worker. Agents that run in parallel must not share a
-// name; one worktree per agent gives each a distinct default.
-func resolveActor(flagValue string) string {
-	if flagValue != "" {
-		return flagValue
+// who names the worker. Agents that run in parallel must not share a name;
+// one worktree per agent gives each a distinct default.
+func (o *opts) who() string {
+	if o.actor != "" {
+		return o.actor
 	}
 	if v := os.Getenv("MINI_TASK_ACTOR"); v != "" {
 		return v
