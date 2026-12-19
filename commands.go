@@ -589,9 +589,14 @@ Only for a quick question or a change too small to track, skip this and just ans
 func cmdPrime(args []string) error {
 	o := newOpts("prime", "")
 	var hook bool
-	o.fs.BoolVar(&hook, "hook", false, "for a session-start hook: without a database, print a hint and succeed")
+	o.fs.BoolVar(&hook, "hook", false, "for a session-start hook: sync quietly first; without a database, print a hint and succeed")
 	if _, err := o.parse(args); err != nil {
 		return err
+	}
+	// Claude Code runs the hooks of one event in parallel, so a sync hook of
+	// its own could finish after prime has printed.
+	if dir, err := os.Getwd(); hook && err == nil {
+		quietSync(dir)
 	}
 	s, err := openStore()
 	if err != nil {

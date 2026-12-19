@@ -27,7 +27,7 @@ type command struct {
 
 var commands = []command{
 	{"init", "", "create the task database for this project", cmdInit},
-	{"setup", "claude", "install agent hooks (prime at session start, heartbeat while working)", cmdSetup},
+	{"setup", "claude", "install agent hooks (prime at session start, heartbeat while working, sync after each turn)", cmdSetup},
 	{"prime", "", "print the workflow, your claimed tasks and project memories", cmdPrime},
 	{"create", "<title>", "add a task", cmdCreate},
 	{"show", "<id>", "show one task with its dependencies", cmdShow},

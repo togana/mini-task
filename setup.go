@@ -165,6 +165,7 @@ func setupClaude(path string) ([]string, error) {
 	}
 	add("SessionStart", "", primeHook)
 	add("PostToolUse", "*", "mini-task heartbeat --quiet")
+	add("Stop", "", syncHook)
 	if len(added) == 0 {
 		return nil, nil
 	}
@@ -180,6 +181,10 @@ func setupClaude(path string) ([]string, error) {
 }
 
 const primeHook = "mini-task prime --hook"
+
+// A Stop hook that exits 2 keeps the agent from stopping, and a mini-task
+// older than sync answers an unknown command with exit 2.
+const syncHook = "mini-task sync --quiet || true"
 
 func hasHookCommand(entries []any, command string) bool {
 	for _, e := range entries {

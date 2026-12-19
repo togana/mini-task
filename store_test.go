@@ -395,8 +395,8 @@ func TestSetupClaudeKeepsSettingsAndIsIdempotent(t *testing.T) {
 	os.WriteFile(path, []byte(`{"permissions":{"allow":["Bash(ls:*)"]},"hooks":{"PostToolUse":[{"matcher":"Edit","hooks":[{"type":"command","command":"gofmt -l ."}]}]}}`), 0o644)
 
 	added, err := setupClaude(path)
-	if err != nil || len(added) != 2 {
-		t.Fatalf("first run added %v, %v; want 2 hooks", added, err)
+	if err != nil || len(added) != 3 {
+		t.Fatalf("first run added %v, %v; want 3 hooks", added, err)
 	}
 	again, err := setupClaude(path)
 	if err != nil || len(again) != 0 {
@@ -421,6 +421,9 @@ func TestSetupClaudeKeepsSettingsAndIsIdempotent(t *testing.T) {
 	}
 	if got := cfg.Hooks["SessionStart"][0].Hooks[0].Command; got != primeHook {
 		t.Fatalf("SessionStart hook = %q", got)
+	}
+	if got := cfg.Hooks["Stop"][0].Hooks[0].Command; got != syncHook {
+		t.Fatalf("Stop hook = %q", got)
 	}
 
 	bad := filepath.Join(t.TempDir(), "settings.json")
