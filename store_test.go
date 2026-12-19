@@ -322,23 +322,70 @@ func TestListSortByTime(t *testing.T) {
 	}
 }
 
+var memoryRefPattern = regexp.MustCompile(`^mm-[a-z2-7]{6}$`)
+
 func TestMemories(t *testing.T) {
 	s, _ := newStore(t)
-	s.Remember("", "tests need docker running")
+	now := time.Unix(1_800_000_000, 0)
+	s.now = func() time.Time { return now }
+	free, _ := s.Remember("", "tests need docker running")
 	s.Remember("api.v2", "old")
-	s.Remember("api.v2", "v2 lives under /internal/api2")
+	keyed, _ := s.Remember("api.v2", "v2 lives under /internal/api2")
 	ms, _ := s.Memories()
 	if len(ms) != 2 || ms[1].Text != "v2 lives under /internal/api2" {
 		t.Fatalf("memories = %+v, want 2 with the key replaced", ms)
 	}
-	if err := s.Forget("api.v2"); err != nil {
+	if !memoryRefPattern.MatchString(free.ID) || keyed.ID != keyRef("api.v2") || ms[1].ID != keyed.ID {
+		t.Fatalf("refs %s, %s; want a random one and %s", free.ID, keyed.ID, keyRef("api.v2"))
+	}
+	if !keyed.UpdatedAt.Equal(now.Add(time.Second)) {
+		t.Fatalf("updated_at = %v, want one second past the replaced version", keyed.UpdatedAt)
+	}
+	if ref, err := s.Forget("api.v2"); err != nil || ref != keyed.ID {
+		t.Fatalf("forget by key = %s, %v", ref, err)
+	}
+	if _, err := s.Forget("api.v2"); err == nil || !strings.Contains(err.Error(), "already forgotten") {
+		t.Fatalf("second forget: err = %v, want already forgotten", err)
+	}
+	if _, err := s.Forget("#" + strings.ToUpper(strings.TrimPrefix(free.ID, "mm-"))); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.Forget("1"); err != nil {
-		t.Fatal(err)
-	}
-	if err := s.Forget("nope"); err == nil {
+	if _, err := s.Forget("nope"); err == nil {
 		t.Fatal("forgetting a missing memory succeeded")
+	}
+	if ms, _ := s.Memories(); len(ms) != 0 {
+		t.Fatalf("memories after forgetting = %+v, want none", ms)
+	}
+	again, err := s.Remember("api.v2", "back")
+	if err != nil || again.ID != keyed.ID {
+		t.Fatalf("remember after forget = %+v, %v; want %s revived", again, err, keyed.ID)
+	}
+	if ms, _ := s.Memories(); len(ms) != 1 || ms[0].Text != "back" {
+		t.Fatalf("memories after reviving = %+v", ms)
+	}
+}
+
+func TestDependencyChangesBumpTheDependent(t *testing.T) {
+	s, _ := newStore(t)
+	now := time.Unix(1_800_000_000, 0)
+	s.now = func() time.Time { return now }
+	a := mustCreate(t, s, "a", 2)
+	b := mustCreate(t, s, "b", 2)
+	now = now.Add(time.Minute)
+	if err := s.AddDep(b.ID, a.ID); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := s.Get(b.ID); !got.UpdatedAt.Equal(now) {
+		t.Fatalf("b updated_at = %v after dep add, want %v", got.UpdatedAt, now)
+	}
+	if got, _ := s.Get(a.ID); got.UpdatedAt.Equal(now) {
+		t.Fatal("dep add bumped the blocker")
+	}
+	if err := s.RemoveDep(b.ID, a.ID); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := s.Get(b.ID); !got.UpdatedAt.Equal(now.Add(time.Second)) {
+		t.Fatalf("b updated_at = %v after dep rm in the same second, want %v", got.UpdatedAt, now.Add(time.Second))
 	}
 }
 
@@ -348,8 +395,8 @@ func TestSetupClaudeKeepsSettingsAndIsIdempotent(t *testing.T) {
 	os.WriteFile(path, []byte(`{"permissions":{"allow":["Bash(ls:*)"]},"hooks":{"PostToolUse":[{"matcher":"Edit","hooks":[{"type":"command","command":"gofmt -l ."}]}]}}`), 0o644)
 
 	added, err := setupClaude(path)
-	if err != nil || len(added) != 2 {
-		t.Fatalf("first run added %v, %v; want 2 hooks", added, err)
+	if err != nil || len(added) != 3 {
+		t.Fatalf("first run added %v, %v; want 3 hooks", added, err)
 	}
 	again, err := setupClaude(path)
 	if err != nil || len(again) != 0 {
@@ -374,6 +421,9 @@ func TestSetupClaudeKeepsSettingsAndIsIdempotent(t *testing.T) {
 	}
 	if got := cfg.Hooks["SessionStart"][0].Hooks[0].Command; got != primeHook {
 		t.Fatalf("SessionStart hook = %q", got)
+	}
+	if got := cfg.Hooks["Stop"][0].Hooks[0].Command; got != syncHook {
+		t.Fatalf("Stop hook = %q", got)
 	}
 
 	bad := filepath.Join(t.TempDir(), "settings.json")
@@ -535,15 +585,17 @@ func TestMigrateFromSchema2(t *testing.T) {
 			('design', 2, %[1]d, %[1]d), ('api', 2, %[1]d, %[1]d), ('urgent', 0, %[1]d, %[1]d)`, n),
 		fmt.Sprintf(`INSERT INTO issues (title, priority, status, assignee, lease_expires_at, lease_ttl, started_at, created_at, updated_at)
 			VALUES ('held', 1, 'in_progress', 'w1', %d, 1800, %d, %d, %d)`, lease, n, n, n),
-		`INSERT INTO deps (issue_id, depends_on_id) VALUES (2, 1)`)
+		`INSERT INTO deps (issue_id, depends_on_id) VALUES (2, 1)`,
+		fmt.Sprintf(`INSERT INTO memories (key, text, updated_at) VALUES
+			(NULL, 'free one', %[1]d), ('build', 'make all', %[1]d), (NULL, 'free two', %[1]d)`, n))
 
 	s, err := OpenStore(path)
 	if err != nil {
 		t.Fatal(err)
 	}
 	s.now = func() time.Time { return now }
-	if v := userVersion(t, s); v != 3 {
-		t.Fatalf("user_version = %d, want 3", v)
+	if v := userVersion(t, s); v != schemaVersion {
+		t.Fatalf("user_version = %d, want %d", v, schemaVersion)
 	}
 	fresh, _ := newStore(t)
 	if got, want := schemaOf(t, s), schemaOf(t, fresh); got != want {
@@ -582,6 +634,13 @@ func TestMigrateFromSchema2(t *testing.T) {
 	if !refPattern.MatchString(is.ID) || len(is.BlockedBy) != 1 || is.BlockedBy[0] != "mt-1" {
 		t.Fatalf("new task = %+v, want a new-format ref blocked by mt-1", is)
 	}
+	ms, err := s.Memories()
+	if err != nil || len(ms) != 3 {
+		t.Fatalf("memories = %+v, %v; want 3", ms, err)
+	}
+	if ms[1].ID != "mm-irlvz5" || !memoryRefPattern.MatchString(ms[0].ID) || !memoryRefPattern.MatchString(ms[2].ID) || ms[0].ID == ms[2].ID {
+		t.Fatalf("memory refs = %s, %s, %s; want random, mm-irlvz5, random", ms[0].ID, ms[1].ID, ms[2].ID)
+	}
 	before := schemaOf(t, s)
 	s.Close()
 
@@ -590,7 +649,7 @@ func TestMigrateFromSchema2(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer again.Close()
-	if v := userVersion(t, again); v != 3 || schemaOf(t, again) != before {
+	if v := userVersion(t, again); v != schemaVersion || schemaOf(t, again) != before {
 		t.Fatalf("second open changed the database (user_version %d)", v)
 	}
 	if all, _ := again.List(ListFilter{All: true, Sort: "created"}); ids(all) != "mt-1,mt-2,mt-3,mt-4,"+is.ID {

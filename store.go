@@ -2,10 +2,11 @@ package main
 
 import (
 	"crypto/rand"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/base32"
 	"errors"
 	"fmt"
-	"strconv"
 	"strings"
 	"time"
 
@@ -21,6 +22,7 @@ const (
 var migrations = []struct {
 	version int
 	sql     string
+	fn      func(tx *sql.Tx) error
 }{
 	{2, `
 CREATE TABLE IF NOT EXISTS issues (
@@ -54,18 +56,24 @@ CREATE TABLE IF NOT EXISTS memories (
 	text       TEXT NOT NULL,
 	updated_at INTEGER NOT NULL
 );
-`},
+`, nil},
 	{3, `
 ALTER TABLE issues ADD COLUMN ref TEXT NOT NULL DEFAULT '';
 UPDATE issues SET ref = 'mt-' || id;
 CREATE UNIQUE INDEX issues_ref ON issues (ref);
-`},
+`, nil},
+	{4, `
+ALTER TABLE memories ADD COLUMN ref TEXT NOT NULL DEFAULT '';
+ALTER TABLE memories ADD COLUMN deleted_at INTEGER;
+`, fillMemoryRefs},
 }
 
 var schemaVersion = migrations[len(migrations)-1].version
 
 const hasOpenBlocker = `EXISTS (SELECT 1 FROM deps d JOIN issues b ON b.id = d.depends_on_id
 	WHERE d.issue_id = issues.id AND b.status <> 'closed')`
+
+const bumpUpdated = `updated_at = MAX(?, updated_at + 1)`
 
 const backToOpen = `status = 'open', assignee = '', lease_expires_at = NULL, lease_ttl = NULL, started_at = NULL`
 
@@ -109,7 +117,7 @@ type Reclaimed struct {
 }
 
 type Memory struct {
-	ID        int64     `json:"id"`
+	ID        string    `json:"id"`
 	Key       string    `json:"key,omitempty"`
 	Text      string    `json:"text"`
 	UpdatedAt time.Time `json:"updated_at"`
@@ -133,14 +141,28 @@ type dbtx interface {
 	QueryRow(query string, args ...any) *sql.Row
 }
 
-var newRef = func() string { return "mt-" + strings.ToLower(rand.Text()[:6]) }
+func randomSuffix() string { return strings.ToLower(rand.Text()[:6]) }
 
-func normalizeRef(s string) (string, error) {
-	t := strings.TrimPrefix(strings.TrimPrefix(strings.ToLower(strings.TrimSpace(s)), "#"), "mt-")
+var (
+	newRef       = func() string { return "mt-" + randomSuffix() }
+	newMemoryRef = func() string { return "mm-" + randomSuffix() }
+)
+
+func keyRef(key string) string {
+	sum := sha256.Sum256([]byte(key))
+	return "mm-" + strings.ToLower(base32.StdEncoding.EncodeToString(sum[:])[:6])
+}
+
+func normalizeRef(s string) (string, error) { return normalizePrefixed(s, "mt-", "task") }
+
+func normalizeMemoryRef(s string) (string, error) { return normalizePrefixed(s, "mm-", "memory") }
+
+func normalizePrefixed(s, prefix, what string) (string, error) {
+	t := strings.TrimPrefix(strings.TrimPrefix(strings.ToLower(strings.TrimSpace(s)), "#"), prefix)
 	if t == "" {
-		return "", fmt.Errorf("invalid task id %q (expected mt-<id>)", s)
+		return "", fmt.Errorf("invalid %s id %q (expected %s<id>)", what, s, prefix)
 	}
-	return "mt-" + t, nil
+	return prefix + t, nil
 }
 
 func lookup(q dbtx, ref string) (int64, error) {
@@ -193,8 +215,47 @@ func (s *Store) migrate(tx *sql.Tx) error {
 		if _, err := tx.Exec(m.sql); err != nil {
 			return fmt.Errorf("schema %d: %w", m.version, err)
 		}
+		if m.fn != nil {
+			if err := m.fn(tx); err != nil {
+				return fmt.Errorf("schema %d: %w", m.version, err)
+			}
+		}
 	}
 	_, err := tx.Exec(fmt.Sprintf("PRAGMA user_version = %d", schemaVersion))
+	return err
+}
+
+func fillMemoryRefs(tx *sql.Tx) error {
+	rows, err := tx.Query("SELECT id, key FROM memories ORDER BY key IS NULL, id")
+	if err != nil {
+		return err
+	}
+	refs := map[int64]string{}
+	used := map[string]bool{}
+	for rows.Next() {
+		var id int64
+		var key sql.NullString
+		if err := rows.Scan(&id, &key); err != nil {
+			rows.Close()
+			return err
+		}
+		ref := keyRef(key.String)
+		if !key.Valid {
+			for ref = newMemoryRef(); used[ref]; ref = newMemoryRef() {
+			}
+		}
+		refs[id], used[ref] = ref, true
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for id, ref := range refs {
+		if _, err := tx.Exec("UPDATE memories SET ref = ? WHERE id = ?", ref, id); err != nil {
+			return err
+		}
+	}
+	_, err = tx.Exec("CREATE UNIQUE INDEX memories_ref ON memories (ref)")
 	return err
 }
 
@@ -373,6 +434,7 @@ func (s *Store) Get(ref string) (*IssueDetail, error) {
 type ListFilter struct {
 	Status   string
 	Assignee string
+	Leased   bool
 	All      bool
 	Sort     string
 }
@@ -397,6 +459,9 @@ func (s *Store) List(f ListFilter) ([]*Issue, error) {
 	}
 	if f.Assignee != "" {
 		where, args = append(where, "assignee = ?"), append(args, f.Assignee)
+	}
+	if f.Leased {
+		where = append(where, "lease_expires_at IS NOT NULL")
 	}
 	order, ok := listOrder[f.Sort]
 	if !ok {
@@ -423,7 +488,7 @@ func (s *Store) Update(ref string, c Changes) (*Issue, error) {
 		if err != nil {
 			return err
 		}
-		set, args := []string{"updated_at = ?"}, []any{s.now().Unix()}
+		set, args := []string{bumpUpdated}, []any{s.now().Unix()}
 		if c.Title != nil {
 			title, err := cleanTitle(*c.Title)
 			if err != nil {
@@ -461,14 +526,16 @@ func (s *Store) CloseIssue(ref, actor, reason string, force bool) (*Issue, []*Is
 		if err != nil {
 			return err
 		}
-		switch {
-		case is.Status == statusClosed:
+		if is.Status == statusClosed {
 			return fmt.Errorf("%s is already closed", is.ID)
-		case is.Status == statusInProgress && is.Assignee != actor && !force:
-			return fmt.Errorf("%s is claimed by %q, not by you (%q); use --force to close it anyway", is.ID, is.Assignee, actor)
+		}
+		if is.Status == statusInProgress && !force {
+			if err := notYours(is, actor, "close"); err != nil {
+				return err
+			}
 		}
 		now := s.now().Unix()
-		if _, err := tx.Exec(`UPDATE issues SET status = 'closed', closed_at = ?, close_reason = ?, updated_at = ?,
+		if _, err := tx.Exec(`UPDATE issues SET status = 'closed', closed_at = ?, close_reason = ?, `+bumpUpdated+`,
 			lease_expires_at = NULL, lease_ttl = NULL WHERE id = ?`, now, reason, now, id); err != nil {
 			return err
 		}
@@ -497,7 +564,7 @@ func (s *Store) Reopen(ref string) (*Issue, error) {
 		if is.Status != statusClosed {
 			return fmt.Errorf("%s is not closed (status: %s)", is.ID, is.Status)
 		}
-		if _, err := tx.Exec(`UPDATE issues SET `+backToOpen+`, closed_at = NULL, close_reason = '', updated_at = ?
+		if _, err := tx.Exec(`UPDATE issues SET `+backToOpen+`, closed_at = NULL, close_reason = '', `+bumpUpdated+`
 			WHERE id = ?`, s.now().Unix(), id); err != nil {
 			return err
 		}
@@ -533,8 +600,22 @@ func addDep(tx dbtx, ref, dependsOnRef string) error {
 	return err
 }
 
+func (s *Store) touch(tx dbtx, id int64) error {
+	_, err := tx.Exec("UPDATE issues SET "+bumpUpdated+" WHERE id = ?", s.now().Unix(), id)
+	return err
+}
+
 func (s *Store) AddDep(ref, dependsOnRef string) error {
-	return s.inTx(func(tx *sql.Tx) error { return addDep(tx, ref, dependsOnRef) })
+	return s.inTx(func(tx *sql.Tx) error {
+		if err := addDep(tx, ref, dependsOnRef); err != nil {
+			return err
+		}
+		id, err := lookup(tx, ref)
+		if err != nil {
+			return err
+		}
+		return s.touch(tx, id)
+	})
 }
 
 func (s *Store) RemoveDep(ref, dependsOnRef string) error {
@@ -554,7 +635,7 @@ func (s *Store) RemoveDep(ref, dependsOnRef string) error {
 		if n, _ := res.RowsAffected(); n == 0 {
 			return fmt.Errorf("%s does not depend on %s", ref, dependsOnRef)
 		}
-		return nil
+		return s.touch(tx, id)
 	})
 }
 
@@ -585,7 +666,7 @@ func (s *Store) reclaim(tx dbtx, grace time.Duration) ([]Reclaimed, error) {
 	if err := rows.Err(); err != nil || len(out) == 0 {
 		return out, err
 	}
-	_, err = tx.Exec(`UPDATE issues SET `+backToOpen+`, updated_at = ?
+	_, err = tx.Exec(`UPDATE issues SET `+backToOpen+`, `+bumpUpdated+`
 		WHERE status = 'in_progress' AND lease_expires_at IS NOT NULL AND lease_expires_at <= ?`, s.now().Unix(), cutoff)
 	return out, err
 }
@@ -615,7 +696,7 @@ func (s *Store) Ready(grace time.Duration) ([]*Issue, []Reclaimed, error) {
 func (s *Store) claim(tx dbtx, id int64, actor string, ttl time.Duration) (bool, error) {
 	now := s.now()
 	res, err := tx.Exec(`UPDATE issues SET status = 'in_progress', assignee = ?, lease_expires_at = ?, lease_ttl = ?,
-		started_at = ?, updated_at = ? WHERE id = ? AND status = 'open' AND NOT `+hasOpenBlocker,
+		started_at = ?, `+bumpUpdated+` WHERE id = ? AND status = 'open' AND NOT `+hasOpenBlocker,
 		actor, now.Add(ttl).Unix(), int64(ttl/time.Second), now.Unix(), now.Unix(), id)
 	if err != nil {
 		return false, err
@@ -687,7 +768,7 @@ func (s *Store) ClaimNext(actor string, ttl, grace time.Duration) (*Issue, []Rec
 func (s *Store) Heartbeat(actor, ref string, ttl time.Duration) ([]*Issue, error) {
 	var out []*Issue
 	err := s.inTx(func(tx *sql.Tx) error {
-		held, heldArgs := "status = 'in_progress' AND assignee = ?", []any{actor}
+		held, heldArgs := "status = 'in_progress' AND assignee = ? AND lease_expires_at IS NOT NULL", []any{actor}
 		var id int64
 		if ref != "" {
 			var err error
@@ -709,7 +790,10 @@ func (s *Store) Heartbeat(actor, ref string, ttl time.Duration) ([]*Issue, error
 			if err != nil {
 				return err
 			}
-			if is.Status == statusInProgress {
+			switch {
+			case is.claimedElsewhere():
+				return fmt.Errorf("%s is claimed by %q on another machine: stop working on it", is.ID, is.Assignee)
+			case is.Status == statusInProgress:
 				return fmt.Errorf("%s is held by %q, not by you (%q): stop working on it", is.ID, is.Assignee, actor)
 			}
 			return fmt.Errorf("%s is no longer yours (status: %s): stop working on it", is.ID, is.Status)
@@ -718,6 +802,20 @@ func (s *Store) Heartbeat(actor, ref string, ttl time.Duration) ([]*Issue, error
 		return err
 	})
 	return out, err
+}
+
+func (is *Issue) claimedElsewhere() bool {
+	return is.Status == statusInProgress && is.LeaseExpiresAt == nil
+}
+
+func notYours(is *Issue, actor, verb string) error {
+	switch {
+	case is.Assignee != actor:
+		return fmt.Errorf("%s is claimed by %q, not by you (%q); use --force to %s it anyway", is.ID, is.Assignee, actor, verb)
+	case is.claimedElsewhere():
+		return fmt.Errorf("%s is claimed by %q on another machine; use --force to %s it anyway", is.ID, is.Assignee, verb)
+	}
+	return nil
 }
 
 func (s *Store) Release(ref, actor string, force bool) (*Issue, error) {
@@ -734,10 +832,12 @@ func (s *Store) Release(ref, actor string, force bool) (*Issue, error) {
 		if is.Status != statusInProgress {
 			return fmt.Errorf("%s is not in progress (status: %s)", is.ID, is.Status)
 		}
-		if is.Assignee != actor && !force {
-			return fmt.Errorf("%s is claimed by %q, not by you (%q); use --force to release it anyway", is.ID, is.Assignee, actor)
+		if !force {
+			if err := notYours(is, actor, "release"); err != nil {
+				return err
+			}
 		}
-		if _, err := tx.Exec(`UPDATE issues SET `+backToOpen+`, updated_at = ? WHERE id = ?`, s.now().Unix(), id); err != nil {
+		if _, err := tx.Exec(`UPDATE issues SET `+backToOpen+`, `+bumpUpdated+` WHERE id = ?`, s.now().Unix(), id); err != nil {
 			return err
 		}
 		out, err = getIssue(tx, id)
@@ -765,51 +865,64 @@ func (s *Store) Remember(key, text string) (*Memory, error) {
 		now := s.now().Unix()
 		var id int64
 		if key == "" {
-			res, err := tx.Exec("INSERT INTO memories (text, updated_at) VALUES (?, ?)", text, now)
-			if err != nil {
-				return err
+			for range 10 {
+				err := tx.QueryRow(`INSERT INTO memories (ref, text, updated_at) VALUES (?, ?, ?)
+					ON CONFLICT (ref) DO NOTHING RETURNING id`, newMemoryRef(), text, now).Scan(&id)
+				if !errors.Is(err, sql.ErrNoRows) {
+					if err != nil {
+						return err
+					}
+					break
+				}
 			}
-			if id, err = res.LastInsertId(); err != nil {
-				return err
+			if id == 0 {
+				return errors.New("could not find an unused memory id")
 			}
-		} else {
-			if _, err := tx.Exec(`INSERT INTO memories (key, text, updated_at) VALUES (?, ?, ?)
-				ON CONFLICT (key) DO UPDATE SET text = excluded.text, updated_at = excluded.updated_at`, key, text, now); err != nil {
-				return err
-			}
-			if err := tx.QueryRow("SELECT id FROM memories WHERE key = ?", key).Scan(&id); err != nil {
-				return err
-			}
+		} else if err := tx.QueryRow(`INSERT INTO memories (ref, key, text, updated_at) VALUES (?, ?, ?, ?)
+			ON CONFLICT (key) DO UPDATE SET text = excluded.text, deleted_at = NULL,
+				updated_at = MAX(excluded.updated_at, memories.updated_at + 1)
+			RETURNING id`, keyRef(key), key, text, now).Scan(&id); err != nil {
+			return err
 		}
-		out = &Memory{ID: id, Key: key, Text: text, UpdatedAt: unix(now)}
+		ms, err := queryMemories(tx, "id = ?", id)
+		if err != nil {
+			return err
+		}
+		out = &ms[0]
 		return nil
 	})
 	return out, err
 }
 
-func (s *Store) Forget(keyOrID string) error {
-	return s.inTx(func(tx *sql.Tx) error {
-		res, err := tx.Exec("DELETE FROM memories WHERE key = ?", keyOrID)
-		if err != nil {
+func (s *Store) Forget(keyOrRef string) (string, error) {
+	var ref string
+	err := s.inTx(func(tx *sql.Tx) error {
+		var deleted sql.NullInt64
+		err := tx.QueryRow("SELECT ref, deleted_at FROM memories WHERE key = ?", keyOrRef).Scan(&ref, &deleted)
+		if errors.Is(err, sql.ErrNoRows) {
+			if r, nerr := normalizeMemoryRef(keyOrRef); nerr == nil {
+				err = tx.QueryRow("SELECT ref, deleted_at FROM memories WHERE ref = ?", r).Scan(&ref, &deleted)
+			}
+		}
+		switch {
+		case errors.Is(err, sql.ErrNoRows):
+			return fmt.Errorf("no memory with key or id %q", keyOrRef)
+		case err != nil:
 			return err
+		case deleted.Valid:
+			return fmt.Errorf("%s is already forgotten", ref)
 		}
-		if n, _ := res.RowsAffected(); n > 0 {
-			return nil
-		}
-		if id, perr := strconv.ParseInt(keyOrID, 10, 64); perr == nil {
-			if res, err = tx.Exec("DELETE FROM memories WHERE id = ?", id); err != nil {
-				return err
-			}
-			if n, _ := res.RowsAffected(); n > 0 {
-				return nil
-			}
-		}
-		return fmt.Errorf("no memory with key or number %q", keyOrID)
+		now := s.now().Unix()
+		_, err = tx.Exec("UPDATE memories SET deleted_at = ?, "+bumpUpdated+" WHERE ref = ?", now, now, ref)
+		return err
 	})
+	return ref, err
 }
 
-func (s *Store) Memories() ([]Memory, error) {
-	rows, err := s.db.Query("SELECT id, COALESCE(key, ''), text, updated_at FROM memories ORDER BY id")
+func (s *Store) Memories() ([]Memory, error) { return queryMemories(s.db, "deleted_at IS NULL") }
+
+func queryMemories(q dbtx, where string, args ...any) ([]Memory, error) {
+	rows, err := q.Query("SELECT ref, COALESCE(key, ''), text, updated_at FROM memories WHERE "+where+" ORDER BY id", args...)
 	if err != nil {
 		return nil, err
 	}

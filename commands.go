@@ -1,6 +1,8 @@
 package main
 
 import (
+	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -490,34 +492,35 @@ func cmdRemember(args []string) error {
 	if err != nil {
 		return err
 	}
-	return o.emit(m, func() { fmt.Printf("remembered #%d\n", m.ID) })
+	return o.emit(m, func() { fmt.Println("remembered", m.ID) })
 }
 
 func cmdForget(args []string) error {
-	o := newOpts("forget", "<key|number>")
+	o := newOpts("forget", "<key|id>")
 	pos, err := o.parse(args)
 	if err != nil {
 		return err
 	}
 	if len(pos) != 1 {
-		return o.fail("expected one memory key or number")
+		return o.fail("expected one memory key or id")
 	}
 	s, err := openStore()
 	if err != nil {
 		return err
 	}
 	defer s.Close()
-	if err := s.Forget(pos[0]); err != nil {
+	ref, err := s.Forget(pos[0])
+	if err != nil {
 		return err
 	}
-	return o.emit(map[string]string{"forgot": pos[0]}, func() { fmt.Println("forgot", pos[0]) })
+	return o.emit(map[string]string{"forgot": ref}, func() { fmt.Println("forgot", ref) })
 }
 
 func memoryLine(m Memory) string {
 	if m.Key != "" {
-		return fmt.Sprintf("#%d [%s] %s", m.ID, m.Key, m.Text)
+		return fmt.Sprintf("%s [%s] %s", m.ID, m.Key, m.Text)
 	}
-	return fmt.Sprintf("#%d %s", m.ID, m.Text)
+	return fmt.Sprintf("%s %s", m.ID, m.Text)
 }
 
 func cmdMemories(args []string) error {
@@ -587,9 +590,15 @@ Only for a quick question or a change too small to track, skip this and just ans
 func cmdPrime(args []string) error {
 	o := newOpts("prime", "")
 	var hook bool
-	o.fs.BoolVar(&hook, "hook", false, "for a session-start hook: without a database, print a hint and succeed")
+	o.fs.BoolVar(&hook, "hook", false, "for a session-start hook: sync quietly first; without a database, print a hint and succeed")
 	if _, err := o.parse(args); err != nil {
 		return err
+	}
+	// Claude Code runs the hooks of one event in parallel, so a sync hook of
+	// its own could finish after prime has printed.
+	var syncErr error
+	if dir, err := os.Getwd(); hook && err == nil {
+		syncErr = quietSync(dir)
 	}
 	s, err := openStore()
 	if err != nil {
@@ -603,7 +612,7 @@ func cmdPrime(args []string) error {
 	}
 	defer s.Close()
 	actor := o.who()
-	mine, err := s.List(ListFilter{Status: statusInProgress, Assignee: actor})
+	mine, err := s.List(ListFilter{Status: statusInProgress, Assignee: actor, Leased: true})
 	if err != nil {
 		return err
 	}
@@ -622,6 +631,9 @@ func cmdPrime(args []string) error {
 		Stats      Stats    `json:"stats"`
 	}{actor, mine, ms, st}
 	return o.emit(out, func() {
+		if errors.Is(syncErr, errLegacyRefClash) {
+			fmt.Printf("mini-task sync has stopped: %v. Run 'mini-task sync' for details.\n\n", syncErr)
+		}
 		fmt.Printf(workflow, actor)
 		fmt.Println("\n## Your claimed tasks")
 		fmt.Println()
@@ -655,5 +667,43 @@ func cmdWhere(args []string) error {
 			fmt.Println("          (not created yet: run 'mini-task init')")
 		}
 		fmt.Println("actor:   ", o.who())
+	})
+}
+
+func cmdSync(args []string) error {
+	o := newOpts("sync", "")
+	var quiet bool
+	o.fs.BoolVar(&quiet, "quiet", false, "for hooks: do nothing until the sync branch exists, print nothing, never fail")
+	if _, err := o.parse(args); err != nil {
+		return err
+	}
+	dir, err := os.Getwd()
+	if quiet {
+		if err == nil {
+			quietSync(dir)
+		}
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	s, err := openStore()
+	if err != nil {
+		return err
+	}
+	defer s.Close()
+	res, err := syncRepo(context.Background(), s, dir)
+	if err != nil {
+		return err
+	}
+	return o.emit(res, func() {
+		for _, w := range res.Warnings {
+			fmt.Fprintln(os.Stderr, "warning:", w)
+		}
+		pushed := "origin/mini-task-sync is up to date"
+		if res.Pushed {
+			pushed = "pushed " + res.Commit[:7] + " to origin/mini-task-sync"
+		}
+		fmt.Printf("imported %d tasks, %d memories; %s\n", res.Tasks, res.Memories, pushed)
 	})
 }
