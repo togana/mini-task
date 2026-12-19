@@ -102,11 +102,7 @@ func cmdCreate(args []string) error {
 
 func cmdShow(args []string) error {
 	o := newOpts("show", "<id>")
-	pos, err := o.parse(args)
-	if err != nil {
-		return err
-	}
-	id, err := o.one(pos)
+	id, err := o.parseID(args)
 	if err != nil {
 		return err
 	}
@@ -189,11 +185,7 @@ func cmdUpdate(args []string) error {
 	o.fs.StringVar(&title, "title", "", "new title")
 	o.fs.StringVar(&desc, "d", "", "new description")
 	o.fs.IntVar(&prio, "p", 0, "new priority, 0 (critical) to 4 (backlog)")
-	pos, err := o.parse(args)
-	if err != nil {
-		return err
-	}
-	id, err := o.one(pos)
+	id, err := o.parseID(args)
 	if err != nil {
 		return err
 	}
@@ -230,11 +222,7 @@ func cmdClose(args []string) error {
 	var force bool
 	o.fs.StringVar(&reason, "reason", "", "what was done")
 	o.fs.BoolVar(&force, "force", false, "close even if another actor holds the task")
-	pos, err := o.parse(args)
-	if err != nil {
-		return err
-	}
-	id, err := o.one(pos)
+	id, err := o.parseID(args)
 	if err != nil {
 		return err
 	}
@@ -261,11 +249,7 @@ func cmdClose(args []string) error {
 
 func cmdReopen(args []string) error {
 	o := newOpts("reopen", "<id>")
-	pos, err := o.parse(args)
-	if err != nil {
-		return err
-	}
-	id, err := o.one(pos)
+	id, err := o.parseID(args)
 	if err != nil {
 		return err
 	}
@@ -372,11 +356,7 @@ func cmdClaim(args []string) error {
 	o := newOpts("claim", "<id>")
 	var ttl time.Duration
 	o.fs.DurationVar(&ttl, "ttl", defaultTTL(), "lease length")
-	pos, err := o.parse(args)
-	if err != nil {
-		return err
-	}
-	id, err := o.one(pos)
+	id, err := o.parseID(args)
 	if err != nil {
 		return err
 	}
@@ -452,11 +432,7 @@ func cmdRelease(args []string) error {
 	o := newOpts("release", "<id>")
 	var force bool
 	o.fs.BoolVar(&force, "force", false, "release even if another actor holds the task")
-	pos, err := o.parse(args)
-	if err != nil {
-		return err
-	}
-	id, err := o.one(pos)
+	id, err := o.parseID(args)
 	if err != nil {
 		return err
 	}
@@ -679,11 +655,10 @@ func cmdWhere(args []string) error {
 	if _, err := o.parse(args); err != nil {
 		return err
 	}
-	dir, err := dataDir()
+	path, err := dbPath()
 	if err != nil {
 		return err
 	}
-	path := dir + string(os.PathSeparator) + dbName
 	_, statErr := os.Stat(path)
 	out := map[string]any{"database": path, "initialized": statErr == nil, "actor": o.who()}
 	return o.emit(out, func() {

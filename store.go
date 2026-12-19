@@ -57,6 +57,9 @@ const schemaVersion = 2
 const hasOpenBlocker = `EXISTS (SELECT 1 FROM deps d JOIN issues b ON b.id = d.depends_on_id
 	WHERE d.issue_id = issues.id AND b.status <> 'closed')`
 
+// backToOpen returns a task to the open pool and drops its claim.
+const backToOpen = `status = 'open', assignee = '', lease_expires_at = NULL, lease_ttl = NULL, started_at = NULL`
+
 const issueCols = `id, title, description, status, priority, assignee,
 	lease_expires_at, lease_ttl, started_at, created_at, updated_at, closed_at, close_reason`
 
@@ -190,19 +193,16 @@ func scanIssue(r interface{ Scan(dest ...any) error }) (*Issue, error) {
 	}
 	is.ID = ref(is.num)
 	is.CreatedAt, is.UpdatedAt = unix(created), unix(updated)
-	if lease.Valid {
-		t := unix(lease.Int64)
-		is.LeaseExpiresAt = &t
-	}
-	if started.Valid {
-		t := unix(started.Int64)
-		is.StartedAt = &t
-	}
-	if closed.Valid {
-		t := unix(closed.Int64)
-		is.ClosedAt = &t
-	}
+	is.LeaseExpiresAt, is.StartedAt, is.ClosedAt = optUnix(lease), optUnix(started), optUnix(closed)
 	return &is, nil
+}
+
+func optUnix(n sql.NullInt64) *time.Time {
+	if !n.Valid {
+		return nil
+	}
+	t := unix(n.Int64)
+	return &t
 }
 
 func queryIssues(q dbtx, query string, args ...any) ([]*Issue, error) {
@@ -257,18 +257,34 @@ func annotate(q dbtx, issues []*Issue) error {
 
 // ---- issues ----
 
-func (s *Store) Create(title, description string, priority int, needs []int64) (*Issue, error) {
-	if strings.TrimSpace(title) == "" {
-		return nil, errors.New("title must not be empty")
+func cleanTitle(title string) (string, error) {
+	t := strings.TrimSpace(title)
+	if t == "" {
+		return "", errors.New("title must not be empty")
 	}
-	if priority < 0 || priority > 4 {
-		return nil, errors.New("priority must be 0 (critical) to 4 (backlog)")
+	return t, nil
+}
+
+func checkPriority(p int) error {
+	if p < 0 || p > 4 {
+		return errors.New("priority must be 0 (critical) to 4 (backlog)")
+	}
+	return nil
+}
+
+func (s *Store) Create(title, description string, priority int, needs []int64) (*Issue, error) {
+	title, err := cleanTitle(title)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkPriority(priority); err != nil {
+		return nil, err
 	}
 	var out *Issue
-	err := s.inTx(func(tx *sql.Tx) error {
+	err = s.inTx(func(tx *sql.Tx) error {
 		now := s.now().Unix()
 		res, err := tx.Exec(`INSERT INTO issues (title, description, priority, created_at, updated_at) VALUES (?, ?, ?, ?, ?)`,
-			strings.TrimSpace(title), description, priority, now, now)
+			title, description, priority, now, now)
 		if err != nil {
 			return err
 		}
@@ -326,11 +342,13 @@ type ListFilter struct {
 	Sort     string // "" or "priority", "created", "started", "closed"
 }
 
+const byPriority = "CASE status WHEN 'in_progress' THEN 0 WHEN 'open' THEN 1 ELSE 2 END, priority, id"
+
 // listOrder maps a sort name to its ORDER BY. Time sorts are oldest first;
 // tasks without that time go last.
 var listOrder = map[string]string{
-	"":         "CASE status WHEN 'in_progress' THEN 0 WHEN 'open' THEN 1 ELSE 2 END, priority, id",
-	"priority": "CASE status WHEN 'in_progress' THEN 0 WHEN 'open' THEN 1 ELSE 2 END, priority, id",
+	"":         byPriority,
+	"priority": byPriority,
 	"created":  "created_at, id",
 	"started":  "started_at IS NULL, started_at, id",
 	"closed":   "closed_at IS NULL, closed_at, id",
@@ -373,17 +391,18 @@ func (s *Store) Update(id int64, c Changes) (*Issue, error) {
 		}
 		set, args := []string{"updated_at = ?"}, []any{s.now().Unix()}
 		if c.Title != nil {
-			if strings.TrimSpace(*c.Title) == "" {
-				return errors.New("title must not be empty")
+			title, err := cleanTitle(*c.Title)
+			if err != nil {
+				return err
 			}
-			set, args = append(set, "title = ?"), append(args, strings.TrimSpace(*c.Title))
+			set, args = append(set, "title = ?"), append(args, title)
 		}
 		if c.Description != nil {
 			set, args = append(set, "description = ?"), append(args, *c.Description)
 		}
 		if c.Priority != nil {
-			if *c.Priority < 0 || *c.Priority > 4 {
-				return errors.New("priority must be 0 (critical) to 4 (backlog)")
+			if err := checkPriority(*c.Priority); err != nil {
+				return err
 			}
 			set, args = append(set, "priority = ?"), append(args, *c.Priority)
 		}
@@ -439,8 +458,8 @@ func (s *Store) Reopen(id int64) (*Issue, error) {
 		if is.Status != statusClosed {
 			return fmt.Errorf("%s is not closed (status: %s)", is.ID, is.Status)
 		}
-		if _, err := tx.Exec(`UPDATE issues SET status = 'open', assignee = '', closed_at = NULL, close_reason = '',
-			started_at = NULL, updated_at = ? WHERE id = ?`, s.now().Unix(), id); err != nil {
+		if _, err := tx.Exec(`UPDATE issues SET `+backToOpen+`, closed_at = NULL, close_reason = '', updated_at = ?
+			WHERE id = ?`, s.now().Unix(), id); err != nil {
 			return err
 		}
 		out, err = getIssue(tx, id)
@@ -524,9 +543,8 @@ func (s *Store) reclaim(tx dbtx, grace time.Duration) ([]Reclaimed, error) {
 	if err := rows.Err(); err != nil || len(out) == 0 {
 		return out, err
 	}
-	_, err = tx.Exec(`UPDATE issues SET status = 'open', assignee = '', lease_expires_at = NULL, lease_ttl = NULL,
-		started_at = NULL, updated_at = ? WHERE status = 'in_progress' AND lease_expires_at IS NOT NULL AND lease_expires_at <= ?`,
-		s.now().Unix(), cutoff)
+	_, err = tx.Exec(`UPDATE issues SET `+backToOpen+`, updated_at = ?
+		WHERE status = 'in_progress' AND lease_expires_at IS NOT NULL AND lease_expires_at <= ?`, s.now().Unix(), cutoff)
 	return out, err
 }
 
@@ -626,16 +644,15 @@ func (s *Store) ClaimNext(actor string, ttl, grace time.Duration) (*Issue, []Rec
 func (s *Store) Heartbeat(actor string, id int64, ttl time.Duration) ([]*Issue, error) {
 	var out []*Issue
 	err := s.inTx(func(tx *sql.Tx) error {
-		secs := int64(ttl / time.Second)
-		query := `UPDATE issues SET
-			lease_ttl = CASE WHEN ? > 0 THEN ? ELSE lease_ttl END,
-			lease_expires_at = ? + CASE WHEN ? > 0 THEN ? ELSE COALESCE(lease_ttl, 1800) END
-			WHERE status = 'in_progress' AND assignee = ?`
-		args := []any{secs, secs, s.now().Unix(), secs, secs, actor}
+		held, heldArgs := "status = 'in_progress' AND assignee = ?", []any{actor}
 		if id > 0 {
-			query, args = query+" AND id = ?", append(args, id)
+			held, heldArgs = held+" AND id = ?", append(heldArgs, id)
 		}
-		res, err := tx.Exec(query, args...)
+		secs := int64(ttl / time.Second)
+		res, err := tx.Exec(`UPDATE issues SET
+			lease_ttl = COALESCE(NULLIF(?, 0), lease_ttl),
+			lease_expires_at = ? + COALESCE(NULLIF(?, 0), lease_ttl, 1800)
+			WHERE `+held, append([]any{secs, s.now().Unix(), secs}, heldArgs...)...)
 		if err != nil {
 			return err
 		}
@@ -649,11 +666,7 @@ func (s *Store) Heartbeat(actor string, id int64, ttl time.Duration) ([]*Issue, 
 			}
 			return fmt.Errorf("%s is no longer yours (status: %s): stop working on it", is.ID, is.Status)
 		}
-		sel, selArgs := "SELECT "+issueCols+" FROM issues WHERE status = 'in_progress' AND assignee = ?", []any{actor}
-		if id > 0 {
-			sel, selArgs = sel+" AND id = ?", append(selArgs, id)
-		}
-		out, err = queryIssues(tx, sel+" ORDER BY id", selArgs...)
+		out, err = queryIssues(tx, "SELECT "+issueCols+" FROM issues WHERE "+held+" ORDER BY id", heldArgs...)
 		return err
 	})
 	return out, err
@@ -673,8 +686,7 @@ func (s *Store) Release(id int64, actor string, force bool) (*Issue, error) {
 		if is.Assignee != actor && !force {
 			return fmt.Errorf("%s is claimed by %q, not by you (%q); use --force to release it anyway", is.ID, is.Assignee, actor)
 		}
-		if _, err := tx.Exec(`UPDATE issues SET status = 'open', assignee = '', lease_expires_at = NULL, lease_ttl = NULL,
-			started_at = NULL, updated_at = ? WHERE id = ?`, s.now().Unix(), id); err != nil {
+		if _, err := tx.Exec(`UPDATE issues SET `+backToOpen+`, updated_at = ? WHERE id = ?`, s.now().Unix(), id); err != nil {
 			return err
 		}
 		out, err = getIssue(tx, id)

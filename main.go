@@ -153,15 +153,17 @@ func (o *opts) fail(format string, a ...any) error {
 	return errUsage
 }
 
-// one returns the single task id a command expects.
-func (o *opts) one(pos []string) (int64, error) {
+// parseID parses the flags and the single task id a command expects.
+func (o *opts) parseID(args []string) (int64, error) {
+	pos, err := o.parse(args)
+	if err != nil {
+		return 0, err
+	}
 	if len(pos) != 1 {
 		return 0, o.fail("expected exactly one task id")
 	}
 	return parseRef(pos[0])
 }
-
-func (o *opts) who() string { return resolveActor(o.actor) }
 
 // emit prints v as JSON, or calls human for the plain-text form.
 func (o *opts) emit(v any, human func()) error {
@@ -222,23 +224,27 @@ func dataDir() (string, error) {
 	}
 }
 
-func openStore() (*Store, error) {
+func dbPath() (string, error) {
 	dir, err := dataDir()
+	return filepath.Join(dir, dbName), err
+}
+
+func openStore() (*Store, error) {
+	path, err := dbPath()
 	if err != nil {
 		return nil, err
 	}
-	path := filepath.Join(dir, dbName)
 	if _, err := os.Stat(path); err != nil {
 		return nil, fmt.Errorf("no task database at %s: run 'mini-task init' first", path)
 	}
 	return OpenStore(path)
 }
 
-// resolveActor names the worker. Agents that run in parallel must not share a
-// name; one worktree per agent gives each a distinct default.
-func resolveActor(flagValue string) string {
-	if flagValue != "" {
-		return flagValue
+// who names the worker. Agents that run in parallel must not share a name;
+// one worktree per agent gives each a distinct default.
+func (o *opts) who() string {
+	if o.actor != "" {
+		return o.actor
 	}
 	if v := os.Getenv("MINI_TASK_ACTOR"); v != "" {
 		return v
