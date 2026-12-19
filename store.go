@@ -1,6 +1,7 @@
 package main
 
 import (
+	"crypto/rand"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -17,7 +18,11 @@ const (
 	statusClosed     = "closed"
 )
 
-const schema = `
+var migrations = []struct {
+	version int
+	sql     string
+}{
+	{2, `
 CREATE TABLE IF NOT EXISTS issues (
 	id               INTEGER PRIMARY KEY AUTOINCREMENT,
 	title            TEXT NOT NULL,
@@ -49,17 +54,22 @@ CREATE TABLE IF NOT EXISTS memories (
 	text       TEXT NOT NULL,
 	updated_at INTEGER NOT NULL
 );
-PRAGMA user_version = 2;
-`
+`},
+	{3, `
+ALTER TABLE issues ADD COLUMN ref TEXT NOT NULL DEFAULT '';
+UPDATE issues SET ref = 'mt-' || id;
+CREATE UNIQUE INDEX issues_ref ON issues (ref);
+`},
+}
 
-const schemaVersion = 2
+var schemaVersion = migrations[len(migrations)-1].version
 
 const hasOpenBlocker = `EXISTS (SELECT 1 FROM deps d JOIN issues b ON b.id = d.depends_on_id
 	WHERE d.issue_id = issues.id AND b.status <> 'closed')`
 
 const backToOpen = `status = 'open', assignee = '', lease_expires_at = NULL, lease_ttl = NULL, started_at = NULL`
 
-const issueCols = `id, title, description, status, priority, assignee,
+const issueCols = `id, ref, title, description, status, priority, assignee,
 	lease_expires_at, lease_ttl, started_at, created_at, updated_at, closed_at, close_reason`
 
 type Issue struct {
@@ -123,15 +133,23 @@ type dbtx interface {
 	QueryRow(query string, args ...any) *sql.Row
 }
 
-func ref(id int64) string { return "mt-" + strconv.FormatInt(id, 10) }
+var newRef = func() string { return "mt-" + strings.ToLower(rand.Text()[:6]) }
 
-func parseRef(s string) (int64, error) {
+func normalizeRef(s string) (string, error) {
 	t := strings.TrimPrefix(strings.TrimPrefix(strings.ToLower(strings.TrimSpace(s)), "#"), "mt-")
-	n, err := strconv.ParseInt(t, 10, 64)
-	if err != nil || n <= 0 {
-		return 0, fmt.Errorf("invalid task id %q (expected mt-<number>)", s)
+	if t == "" {
+		return "", fmt.Errorf("invalid task id %q (expected mt-<id>)", s)
 	}
-	return n, nil
+	return "mt-" + t, nil
+}
+
+func lookup(q dbtx, ref string) (int64, error) {
+	var id int64
+	err := q.QueryRow("SELECT id FROM issues WHERE ref = ?", ref).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, fmt.Errorf("%s not found", ref)
+	}
+	return id, err
 }
 
 // Every transaction takes the write lock when it begins (_txlock=immediate), so
@@ -155,12 +173,29 @@ func OpenStore(path string) (*Store, error) {
 		return nil, fmt.Errorf("%s was written by a newer mini-task (schema %d, this binary knows %d)", path, v, schemaVersion)
 	}
 	if v < schemaVersion {
-		if err := s.inTx(func(tx *sql.Tx) error { _, err := tx.Exec(schema); return err }); err != nil {
+		if err := s.inTx(s.migrate); err != nil {
 			db.Close()
 			return nil, fmt.Errorf("prepare schema: %w", err)
 		}
 	}
 	return s, nil
+}
+
+func (s *Store) migrate(tx *sql.Tx) error {
+	var v int
+	if err := tx.QueryRow("PRAGMA user_version").Scan(&v); err != nil {
+		return err
+	}
+	for _, m := range migrations {
+		if m.version <= v {
+			continue
+		}
+		if _, err := tx.Exec(m.sql); err != nil {
+			return fmt.Errorf("schema %d: %w", m.version, err)
+		}
+	}
+	_, err := tx.Exec(fmt.Sprintf("PRAGMA user_version = %d", schemaVersion))
+	return err
 }
 
 func (s *Store) Close() error { return s.db.Close() }
@@ -183,11 +218,10 @@ func scanIssue(r interface{ Scan(dest ...any) error }) (*Issue, error) {
 	var is Issue
 	var lease, ttl, started, closed sql.NullInt64
 	var created, updated int64
-	if err := r.Scan(&is.num, &is.Title, &is.Description, &is.Status, &is.Priority, &is.Assignee,
+	if err := r.Scan(&is.num, &is.ID, &is.Title, &is.Description, &is.Status, &is.Priority, &is.Assignee,
 		&lease, &ttl, &started, &created, &updated, &closed, &is.CloseReason); err != nil {
 		return nil, err
 	}
-	is.ID = ref(is.num)
 	is.CreatedAt, is.UpdatedAt = unix(created), unix(updated)
 	is.LeaseExpiresAt, is.StartedAt, is.ClosedAt = optUnix(lease), optUnix(started), optUnix(closed)
 	return &is, nil
@@ -220,9 +254,6 @@ func queryIssues(q dbtx, query string, args ...any) ([]*Issue, error) {
 
 func getIssue(q dbtx, id int64) (*Issue, error) {
 	is, err := scanIssue(q.QueryRow("SELECT "+issueCols+" FROM issues WHERE id = ?", id))
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, fmt.Errorf("%s not found", ref(id))
-	}
 	if err != nil {
 		return nil, err
 	}
@@ -230,7 +261,7 @@ func getIssue(q dbtx, id int64) (*Issue, error) {
 }
 
 func annotate(q dbtx, issues []*Issue) error {
-	rows, err := q.Query(`SELECT d.issue_id, d.depends_on_id FROM deps d JOIN issues b ON b.id = d.depends_on_id
+	rows, err := q.Query(`SELECT d.issue_id, b.ref FROM deps d JOIN issues b ON b.id = d.depends_on_id
 		WHERE b.status <> 'closed' ORDER BY d.depends_on_id`)
 	if err != nil {
 		return err
@@ -238,11 +269,12 @@ func annotate(q dbtx, issues []*Issue) error {
 	defer rows.Close()
 	m := map[int64][]string{}
 	for rows.Next() {
-		var a, b int64
+		var a int64
+		var b string
 		if err := rows.Scan(&a, &b); err != nil {
 			return err
 		}
-		m[a] = append(m[a], ref(b))
+		m[a] = append(m[a], b)
 	}
 	for _, is := range issues {
 		is.BlockedBy = m[is.num]
@@ -265,7 +297,7 @@ func checkPriority(p int) error {
 	return nil
 }
 
-func (s *Store) Create(title, description string, priority int, needs []int64) (*Issue, error) {
+func (s *Store) Create(title, description string, priority int, needs []string) (*Issue, error) {
 	title, err := cleanTitle(title)
 	if err != nil {
 		return nil, err
@@ -275,18 +307,12 @@ func (s *Store) Create(title, description string, priority int, needs []int64) (
 	}
 	var out *Issue
 	err = s.inTx(func(tx *sql.Tx) error {
-		now := s.now().Unix()
-		res, err := tx.Exec(`INSERT INTO issues (title, description, priority, created_at, updated_at) VALUES (?, ?, ?, ?, ?)`,
-			title, description, priority, now, now)
-		if err != nil {
-			return err
-		}
-		id, err := res.LastInsertId()
+		ref, id, err := insertIssue(tx, title, description, priority, s.now().Unix())
 		if err != nil {
 			return err
 		}
 		for _, n := range needs {
-			if err := addDep(tx, id, n); err != nil {
+			if err := addDep(tx, ref, n); err != nil {
 				return err
 			}
 		}
@@ -296,7 +322,25 @@ func (s *Store) Create(title, description string, priority int, needs []int64) (
 	return out, err
 }
 
-func (s *Store) Get(id int64) (*IssueDetail, error) {
+func insertIssue(tx dbtx, title, description string, priority int, now int64) (string, int64, error) {
+	for range 10 {
+		ref := newRef()
+		var id int64
+		err := tx.QueryRow(`INSERT INTO issues (ref, title, description, priority, created_at, updated_at)
+			VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (ref) DO NOTHING RETURNING id`,
+			ref, title, description, priority, now, now).Scan(&id)
+		if !errors.Is(err, sql.ErrNoRows) {
+			return ref, id, err
+		}
+	}
+	return "", 0, errors.New("could not find an unused task id")
+}
+
+func (s *Store) Get(ref string) (*IssueDetail, error) {
+	id, err := lookup(s.db, ref)
+	if err != nil {
+		return nil, err
+	}
 	is, err := getIssue(s.db, id)
 	if err != nil {
 		return nil, err
@@ -309,20 +353,18 @@ func (s *Store) Get(id int64) (*IssueDetail, error) {
 		}
 		defer rows.Close()
 		for rows.Next() {
-			var n int64
 			var r DepRef
-			if err := rows.Scan(&n, &r.Title, &r.Status); err != nil {
+			if err := rows.Scan(&r.ID, &r.Title, &r.Status); err != nil {
 				return err
 			}
-			r.ID = ref(n)
 			*dst = append(*dst, r)
 		}
 		return rows.Err()
 	}
-	if err := load(&d.DependsOn, `SELECT b.id, b.title, b.status FROM deps d JOIN issues b ON b.id = d.depends_on_id WHERE d.issue_id = ? ORDER BY b.id`); err != nil {
+	if err := load(&d.DependsOn, `SELECT b.ref, b.title, b.status FROM deps d JOIN issues b ON b.id = d.depends_on_id WHERE d.issue_id = ? ORDER BY b.id`); err != nil {
 		return nil, err
 	}
-	if err := load(&d.Blocks, `SELECT b.id, b.title, b.status FROM deps d JOIN issues b ON b.id = d.issue_id WHERE d.depends_on_id = ? ORDER BY b.id`); err != nil {
+	if err := load(&d.Blocks, `SELECT b.ref, b.title, b.status FROM deps d JOIN issues b ON b.id = d.issue_id WHERE d.depends_on_id = ? ORDER BY b.id`); err != nil {
 		return nil, err
 	}
 	return d, nil
@@ -374,10 +416,11 @@ type Changes struct {
 	Priority    *int
 }
 
-func (s *Store) Update(id int64, c Changes) (*Issue, error) {
+func (s *Store) Update(ref string, c Changes) (*Issue, error) {
 	var out *Issue
 	err := s.inTx(func(tx *sql.Tx) error {
-		if _, err := getIssue(tx, id); err != nil {
+		id, err := lookup(tx, ref)
+		if err != nil {
 			return err
 		}
 		set, args := []string{"updated_at = ?"}, []any{s.now().Unix()}
@@ -400,17 +443,20 @@ func (s *Store) Update(id int64, c Changes) (*Issue, error) {
 		if _, err := tx.Exec("UPDATE issues SET "+strings.Join(set, ", ")+" WHERE id = ?", append(args, id)...); err != nil {
 			return err
 		}
-		var err error
 		out, err = getIssue(tx, id)
 		return err
 	})
 	return out, err
 }
 
-func (s *Store) CloseIssue(id int64, actor, reason string, force bool) (*Issue, []*Issue, error) {
+func (s *Store) CloseIssue(ref, actor, reason string, force bool) (*Issue, []*Issue, error) {
 	var out *Issue
 	var unblocked []*Issue
 	err := s.inTx(func(tx *sql.Tx) error {
+		id, err := lookup(tx, ref)
+		if err != nil {
+			return err
+		}
 		is, err := getIssue(tx, id)
 		if err != nil {
 			return err
@@ -437,9 +483,13 @@ func (s *Store) CloseIssue(id int64, actor, reason string, force bool) (*Issue, 
 	return out, unblocked, err
 }
 
-func (s *Store) Reopen(id int64) (*Issue, error) {
+func (s *Store) Reopen(ref string) (*Issue, error) {
 	var out *Issue
 	err := s.inTx(func(tx *sql.Tx) error {
+		id, err := lookup(tx, ref)
+		if err != nil {
+			return err
+		}
 		is, err := getIssue(tx, id)
 		if err != nil {
 			return err
@@ -457,24 +507,24 @@ func (s *Store) Reopen(id int64) (*Issue, error) {
 	return out, err
 }
 
-func addDep(tx dbtx, id, dependsOn int64) error {
-	if id == dependsOn {
-		return fmt.Errorf("%s cannot depend on itself", ref(id))
+func addDep(tx dbtx, ref, dependsOnRef string) error {
+	if ref == dependsOnRef {
+		return fmt.Errorf("%s cannot depend on itself", ref)
 	}
-	for _, n := range []int64{id, dependsOn} {
-		var one int
-		if err := tx.QueryRow("SELECT 1 FROM issues WHERE id = ?", n).Scan(&one); errors.Is(err, sql.ErrNoRows) {
-			return fmt.Errorf("%s not found", ref(n))
-		} else if err != nil {
-			return err
-		}
+	id, err := lookup(tx, ref)
+	if err != nil {
+		return err
+	}
+	dependsOn, err := lookup(tx, dependsOnRef)
+	if err != nil {
+		return err
 	}
 	var one int
-	err := tx.QueryRow(`WITH RECURSIVE up (id) AS (
+	err = tx.QueryRow(`WITH RECURSIVE up (id) AS (
 			SELECT ? UNION SELECT d.depends_on_id FROM deps d JOIN up ON d.issue_id = up.id)
 		SELECT 1 FROM up WHERE id = ? LIMIT 1`, dependsOn, id).Scan(&one)
 	if err == nil {
-		return fmt.Errorf("%s already waits for %s: adding this would create a cycle", ref(dependsOn), ref(id))
+		return fmt.Errorf("%s already waits for %s: adding this would create a cycle", dependsOnRef, ref)
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
 		return err
@@ -483,18 +533,26 @@ func addDep(tx dbtx, id, dependsOn int64) error {
 	return err
 }
 
-func (s *Store) AddDep(id, dependsOn int64) error {
-	return s.inTx(func(tx *sql.Tx) error { return addDep(tx, id, dependsOn) })
+func (s *Store) AddDep(ref, dependsOnRef string) error {
+	return s.inTx(func(tx *sql.Tx) error { return addDep(tx, ref, dependsOnRef) })
 }
 
-func (s *Store) RemoveDep(id, dependsOn int64) error {
+func (s *Store) RemoveDep(ref, dependsOnRef string) error {
 	return s.inTx(func(tx *sql.Tx) error {
+		id, err := lookup(tx, ref)
+		if err != nil {
+			return err
+		}
+		dependsOn, err := lookup(tx, dependsOnRef)
+		if err != nil {
+			return err
+		}
 		res, err := tx.Exec("DELETE FROM deps WHERE issue_id = ? AND depends_on_id = ?", id, dependsOn)
 		if err != nil {
 			return err
 		}
 		if n, _ := res.RowsAffected(); n == 0 {
-			return fmt.Errorf("%s does not depend on %s", ref(id), ref(dependsOn))
+			return fmt.Errorf("%s does not depend on %s", ref, dependsOnRef)
 		}
 		return nil
 	})
@@ -507,20 +565,20 @@ const readyQuery = `SELECT ` + issueCols + ` FROM issues WHERE status = 'open' A
 // robbed of live work.
 func (s *Store) reclaim(tx dbtx, grace time.Duration) ([]Reclaimed, error) {
 	cutoff := s.now().Add(-grace).Unix()
-	rows, err := tx.Query(`SELECT id, title, assignee, lease_expires_at FROM issues
+	rows, err := tx.Query(`SELECT ref, title, assignee, lease_expires_at FROM issues
 		WHERE status = 'in_progress' AND lease_expires_at IS NOT NULL AND lease_expires_at <= ? ORDER BY id`, cutoff)
 	if err != nil {
 		return nil, err
 	}
 	out := []Reclaimed{}
 	for rows.Next() {
-		var n, exp int64
+		var exp int64
 		var r Reclaimed
-		if err := rows.Scan(&n, &r.Title, &r.PreviousOwner, &exp); err != nil {
+		if err := rows.Scan(&r.ID, &r.Title, &r.PreviousOwner, &exp); err != nil {
 			rows.Close()
 			return nil, err
 		}
-		r.ID, r.LeaseExpiredAt = ref(n), unix(exp)
+		r.LeaseExpiredAt = unix(exp)
 		out = append(out, r)
 	}
 	rows.Close()
@@ -568,9 +626,13 @@ func (s *Store) claim(tx dbtx, id int64, actor string, ttl time.Duration) (bool,
 
 // Claim takes one specific task. Only an open, unblocked task can be claimed,
 // so of several workers racing for it exactly one succeeds.
-func (s *Store) Claim(id int64, actor string, ttl time.Duration) (*Issue, error) {
+func (s *Store) Claim(ref, actor string, ttl time.Duration) (*Issue, error) {
 	var out *Issue
 	err := s.inTx(func(tx *sql.Tx) error {
+		id, err := lookup(tx, ref)
+		if err != nil {
+			return err
+		}
 		ok, err := s.claim(tx, id, actor, ttl)
 		if err != nil {
 			return err
@@ -619,14 +681,19 @@ func (s *Store) ClaimNext(actor string, ttl, grace time.Duration) (*Issue, []Rec
 	return out, reclaimed, err
 }
 
-// Heartbeat pushes the lease forward on one task (id > 0) or on every task the
-// actor holds (id == 0). ttl == 0 keeps the length the claim was made with.
+// Heartbeat pushes the lease forward on one task, or on every task the actor
+// holds when ref is "". ttl == 0 keeps the length the claim was made with.
 // Heartbeating a task you no longer hold is an error: the worker should stop.
-func (s *Store) Heartbeat(actor string, id int64, ttl time.Duration) ([]*Issue, error) {
+func (s *Store) Heartbeat(actor, ref string, ttl time.Duration) ([]*Issue, error) {
 	var out []*Issue
 	err := s.inTx(func(tx *sql.Tx) error {
 		held, heldArgs := "status = 'in_progress' AND assignee = ?", []any{actor}
-		if id > 0 {
+		var id int64
+		if ref != "" {
+			var err error
+			if id, err = lookup(tx, ref); err != nil {
+				return err
+			}
 			held, heldArgs = held+" AND id = ?", append(heldArgs, id)
 		}
 		secs := int64(ttl / time.Second)
@@ -637,7 +704,7 @@ func (s *Store) Heartbeat(actor string, id int64, ttl time.Duration) ([]*Issue, 
 		if err != nil {
 			return err
 		}
-		if n, _ := res.RowsAffected(); n == 0 && id > 0 {
+		if n, _ := res.RowsAffected(); n == 0 && ref != "" {
 			is, err := getIssue(tx, id)
 			if err != nil {
 				return err
@@ -653,9 +720,13 @@ func (s *Store) Heartbeat(actor string, id int64, ttl time.Duration) ([]*Issue, 
 	return out, err
 }
 
-func (s *Store) Release(id int64, actor string, force bool) (*Issue, error) {
+func (s *Store) Release(ref, actor string, force bool) (*Issue, error) {
 	var out *Issue
 	err := s.inTx(func(tx *sql.Tx) error {
+		id, err := lookup(tx, ref)
+		if err != nil {
+			return err
+		}
 		is, err := getIssue(tx, id)
 		if err != nil {
 			return err
