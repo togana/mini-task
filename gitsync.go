@@ -16,9 +16,7 @@ const (
 	syncTracking = "refs/remotes/origin/mini-task-sync"
 	syncRounds   = 3
 	gitTimeout   = 15 * time.Second
-	// Claude Code kills a hook after 60 seconds by default, and prime --hook
-	// must still print the workflow after syncing.
-	quietBudget = 20 * time.Second
+	quietBudget  = 20 * time.Second
 )
 
 type gitError struct {
@@ -88,8 +86,6 @@ func (g *gitRepo) out(ctx context.Context, stdin []byte, args ...string) (string
 	return strings.TrimSpace(string(b)), err
 }
 
-// fetch returns the commit at the tip of the remote branch, or "" when the
-// remote has no such branch yet.
 func (g *gitRepo) fetch(ctx context.Context) (string, error) {
 	_, err := g.run(ctx, nil, "fetch", "--quiet", "--no-tags", "--no-write-fetch-head",
 		"origin", "+"+syncBranch+":"+syncTracking)
@@ -131,8 +127,6 @@ func (g *gitRepo) readSnapshot(ctx context.Context, commit string) (tasks, memor
 	return tasks, memories, err
 }
 
-// commit builds the snapshot commit from objects alone, so the working tree,
-// the index and the checked-out branch are never touched.
 func (g *gitRepo) commit(ctx context.Context, parent string, tasks, memories []byte) (string, error) {
 	var tree strings.Builder
 	for _, f := range []struct {
@@ -149,7 +143,6 @@ func (g *gitRepo) commit(ctx context.Context, parent string, tasks, memories []b
 	if err != nil {
 		return "", err
 	}
-	// commit.gpgSign would otherwise ask for a signature at the end of every turn.
 	args := []string{"commit-tree", "--no-gpg-sign", "-m", "mini-task sync"}
 	if parent != "" {
 		args = append(args, "-p", parent)
@@ -203,7 +196,6 @@ func syncRepo(ctx context.Context, s *Store, dir string) (*SyncResult, error) {
 			return nil, err
 		}
 		beforePush()
-		// Pre-push hooks guard code; this branch only carries task data.
 		if _, pushErr = g.run(ctx, nil, "push", "--quiet", "--no-verify", "origin", commit+":"+syncBranch); pushErr == nil {
 			res.Pushed, res.Commit = true, commit
 			_, err := g.run(ctx, nil, "update-ref", syncTracking, commit)
@@ -214,10 +206,6 @@ func syncRepo(ctx context.Context, s *Store, dir string) (*SyncResult, error) {
 	return nil, fmt.Errorf("gave up after %d rounds: %w", syncRounds, pushErr)
 }
 
-// quietSync is sync for hooks. It does nothing until this clone knows the
-// sync branch. It returns sync's error for the caller to pick what to show:
-// a hook that prints or fails at the end of every turn would get in the
-// agent's way.
 func quietSync(dir string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), quietBudget)
 	defer cancel()

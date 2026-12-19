@@ -73,9 +73,6 @@ var schemaVersion = migrations[len(migrations)-1].version
 const hasOpenBlocker = `EXISTS (SELECT 1 FROM deps d JOIN issues b ON b.id = d.depends_on_id
 	WHERE d.issue_id = issues.id AND b.status <> 'closed')`
 
-// A local write always moves updated_at past the version it replaces, even
-// within the same second or behind another machine's clock, so that sync,
-// where the larger updated_at wins, keeps it.
 const bumpUpdated = `updated_at = MAX(?, updated_at + 1)`
 
 const backToOpen = `status = 'open', assignee = '', lease_expires_at = NULL, lease_ttl = NULL, started_at = NULL`
@@ -151,8 +148,6 @@ var (
 	newMemoryRef = func() string { return "mm-" + randomSuffix() }
 )
 
-// keyRef derives a keyed memory's ref from its key, so that remembering the
-// same key on two machines makes the same memory.
 func keyRef(key string) string {
 	sum := sha256.Sum256([]byte(key))
 	return "mm-" + strings.ToLower(base32.StdEncoding.EncodeToString(sum[:])[:6])
@@ -796,7 +791,7 @@ func (s *Store) Heartbeat(actor, ref string, ttl time.Duration) ([]*Issue, error
 				return err
 			}
 			switch {
-			case is.Status == statusInProgress && is.LeaseExpiresAt == nil:
+			case is.claimedElsewhere():
 				return fmt.Errorf("%s is claimed by %q on another machine: stop working on it", is.ID, is.Assignee)
 			case is.Status == statusInProgress:
 				return fmt.Errorf("%s is held by %q, not by you (%q): stop working on it", is.ID, is.Assignee, actor)
@@ -809,14 +804,15 @@ func (s *Store) Heartbeat(actor, ref string, ttl time.Duration) ([]*Issue, error
 	return out, err
 }
 
-// A claim made on this machine always has a lease. An in_progress task
-// without one was claimed on another machine, even under the same actor name,
-// since the default actor is the checkout's folder name.
+func (is *Issue) claimedElsewhere() bool {
+	return is.Status == statusInProgress && is.LeaseExpiresAt == nil
+}
+
 func notYours(is *Issue, actor, verb string) error {
 	switch {
 	case is.Assignee != actor:
 		return fmt.Errorf("%s is claimed by %q, not by you (%q); use --force to %s it anyway", is.ID, is.Assignee, actor, verb)
-	case is.LeaseExpiresAt == nil:
+	case is.claimedElsewhere():
 		return fmt.Errorf("%s is claimed by %q on another machine; use --force to %s it anyway", is.ID, is.Assignee, verb)
 	}
 	return nil
@@ -898,8 +894,6 @@ func (s *Store) Remember(key, text string) (*Memory, error) {
 	return out, err
 }
 
-// Forget leaves a tombstone instead of deleting the row, so that sync carries
-// the forgetting to other machines.
 func (s *Store) Forget(keyOrRef string) (string, error) {
 	var ref string
 	err := s.inTx(func(tx *sql.Tx) error {

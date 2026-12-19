@@ -631,8 +631,6 @@ func cmdPrime(args []string) error {
 		Stats      Stats    `json:"stats"`
 	}{actor, mine, ms, st}
 	return o.emit(out, func() {
-		// Unlike a network failure, this one does not go away by itself, so
-		// sync would stay stopped without anyone noticing.
 		if errors.Is(syncErr, errLegacyRefClash) {
 			fmt.Printf("mini-task sync has stopped: %v. Run 'mini-task sync' for details.\n\n", syncErr)
 		}

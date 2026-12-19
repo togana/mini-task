@@ -54,8 +54,6 @@ func canonical(v any) []byte {
 	return b
 }
 
-// newer reports whether b replaces a: the larger updated_at wins, and on a tie
-// the larger line, so every machine picks the same version.
 func newer[T any](a, b versioned[T]) bool {
 	if a.at != b.at {
 		return b.at > a.at
@@ -155,8 +153,6 @@ func joinLines[T any](vs []versioned[T]) []byte {
 	return buf.Bytes()
 }
 
-// Leases stay out of the export: they only mean something on the machine that
-// holds the claim.
 func (s *Store) Export() (tasks, memories []byte, err error) {
 	err = s.inTx(func(tx *sql.Tx) error {
 		ts, _, err := readTasks(tx)
@@ -198,9 +194,6 @@ var legacyRef = regexp.MustCompile(`^mt-[0-9]+$`)
 
 var errLegacyRefClash = errors.New("exists on both machines as different tasks (both databases numbered their tasks before random ids); nothing was imported")
 
-// A remote version equal to the local one leaves the row, and so the local
-// lease, alone. A newer version of the claim this machine holds, such as an
-// edit made on another machine, keeps the lease too.
 func (s *Store) Import(tasks, memories []byte) (ImportResult, error) {
 	var res ImportResult
 	remoteTasks, err := parseLines("tasks.jsonl", tasks,
@@ -289,10 +282,6 @@ func importTasks(tx dbtx, remote map[string]versioned[taskRecord]) (int, []strin
 	return len(winners), warnings, err
 }
 
-// breakCycles removes dependency cycles that only exist once two machines'
-// edges are put together. What it drops depends only on the merged graph and
-// its updated_at values, so every machine that merges the same versions drops
-// the same edge and writes the same new version of that task.
 func breakCycles(tx dbtx) ([]string, error) {
 	edges, err := readEdges(tx)
 	if err != nil {
@@ -347,8 +336,6 @@ func breakCycles(tx dbtx) ([]string, error) {
 	}
 }
 
-// findCycle returns the first cycle met walking refs in sorted order, as the
-// refs along it: each waits for the next, and the last for the first.
 func findCycle(graph map[string][]string) []string {
 	nodes := make([]string, 0, len(graph))
 	for n := range graph {
