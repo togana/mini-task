@@ -48,12 +48,17 @@ mini-task setup claude    # Claude Code のフックを .claude/settings.json �
 ## 基本の流れ
 
 ```bash
-mini-task create "スキーマ設計" -p 1
-mini-task create "API 実装" --needs mt-1      # mt-1 が終わるまで着手不可
-mini-task ready                               # いま着手できるもの
-mini-task ready --claim --json                # 先頭を 1 件取る（なければ null）
-mini-task close mt-1 --reason "マージ済み"     # 完了。ブロックが外れたものを表示
+mini-task create "スキーマ設計" -p 1                # mt-k3xq7d ができたとする
+mini-task create "API 実装" --needs mt-k3xq7d      # mt-k3xq7d が終わるまで着手不可
+mini-task ready                                    # いま着手できるもの
+mini-task ready --claim --json                     # 先頭を 1 件取る（なければ null）
+mini-task close mt-k3xq7d --reason "マージ済み"     # 完了。ブロックが外れたものを表示
 ```
+
+タスクの ID は `mt-` と、英小文字と数字の 6 文字です。ほかのマシンで作ったタスクとぶつからないよう、ランダムに決めます。
+大文字でも、`mt-` を省いても指定できます（`K3XQ7D` など）。
+前の版で作ったタスクは、`mt-1` のような番号の ID のまま使えます。
+新しい版で一度開いた DB は、前の版の mini-task では開けなくなります。
 
 エージェントには、セッション開始時に `prime` で次の 2 つの手順が渡ります。
 
@@ -81,7 +86,7 @@ mini-task close mt-1 --reason "マージ済み"     # 完了。ブロックが�
 mini-task list                    # 着手中のタスクに「@担当 for 経過時間」を表示
 mini-task list --sort created     # 作成が古い順
 mini-task list --sort started     # 着手が古い順（未着手は最後）
-mini-task show mt-1               # 作成・着手・完了の時刻と、かかった時間
+mini-task show mt-k3xq7d          # 作成・着手・完了の時刻と、かかった時間
 ```
 
 着手時刻は claim のたびに付け直され、`release` や回収で消えます。完了後は残ります。
@@ -115,7 +120,7 @@ git の外では、カレントディレクトリから上に向かって `.mini
 ## 入れていないもの
 
 複数マシン間の同期、HTTP バックエンド、外部トラッカー連携、
-コメント、ラベル、親子関係（epic）、ハッシュ ID は入れていません。依存は「先に終わるまで待つ」の 1 種類です。
+コメント、ラベル、親子関係（epic）は入れていません。依存は「先に終わるまで待つ」の 1 種類です。
 
 ## テスト
 

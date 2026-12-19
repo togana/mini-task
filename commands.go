@@ -9,7 +9,7 @@ import (
 )
 
 func line(is *Issue) string {
-	s := fmt.Sprintf("%-6s P%d  %-11s  %s", is.ID, is.Priority, is.Status, is.Title)
+	s := fmt.Sprintf("%-9s P%d  %-11s  %s", is.ID, is.Priority, is.Status, is.Title)
 	if is.Status == statusInProgress && is.Assignee != "" {
 		s += "  @" + is.Assignee
 		if is.StartedAt != nil {
@@ -53,16 +53,16 @@ func noteReclaimed(rs []Reclaimed) {
 	}
 }
 
-type refList []int64
+type refList []string
 
 func (r *refList) String() string { return "" }
 func (r *refList) Set(v string) error {
 	for _, part := range strings.Split(v, ",") {
-		n, err := parseRef(part)
+		ref, err := normalizeRef(part)
 		if err != nil {
 			return err
 		}
-		*r = append(*r, n)
+		*r = append(*r, ref)
 	}
 	return nil
 }
@@ -129,10 +129,10 @@ func cmdShow(args []string) error {
 			fmt.Println("closed: ", stamp(*d.ClosedAt), d.CloseReason)
 		}
 		for _, r := range d.DependsOn {
-			fmt.Printf("\nwaits for  %-6s %-11s %s", r.ID, r.Status, r.Title)
+			fmt.Printf("\nwaits for  %-9s %-11s %s", r.ID, r.Status, r.Title)
 		}
 		for _, r := range d.Blocks {
-			fmt.Printf("\nblocks     %-6s %-11s %s", r.ID, r.Status, r.Title)
+			fmt.Printf("\nblocks     %-9s %-11s %s", r.ID, r.Status, r.Title)
 		}
 		if len(d.DependsOn)+len(d.Blocks) > 0 {
 			fmt.Println()
@@ -268,11 +268,11 @@ func cmdDep(args []string) error {
 	if len(pos) != 3 || (pos[0] != "add" && pos[0] != "rm") {
 		return o.fail("expected: add|rm <task> <blocker>")
 	}
-	task, err := parseRef(pos[1])
+	task, err := normalizeRef(pos[1])
 	if err != nil {
 		return err
 	}
-	blocker, err := parseRef(pos[2])
+	blocker, err := normalizeRef(pos[2])
 	if err != nil {
 		return err
 	}
@@ -289,12 +289,12 @@ func cmdDep(args []string) error {
 	if err != nil {
 		return err
 	}
-	out := map[string]string{"action": pos[0], "task": ref(task), "blocker": ref(blocker)}
+	out := map[string]string{"action": pos[0], "task": task, "blocker": blocker}
 	return o.emit(out, func() {
 		if pos[0] == "add" {
-			fmt.Printf("%s now waits for %s\n", ref(task), ref(blocker))
+			fmt.Printf("%s now waits for %s\n", task, blocker)
 		} else {
-			fmt.Printf("%s no longer waits for %s\n", ref(task), ref(blocker))
+			fmt.Printf("%s no longer waits for %s\n", task, blocker)
 		}
 	})
 }
@@ -377,11 +377,11 @@ func cmdHeartbeat(args []string) error {
 	if err != nil {
 		return err
 	}
-	var id int64
+	var ref string
 	switch len(pos) {
 	case 0:
 	case 1:
-		if id, err = parseRef(pos[0]); err != nil {
+		if ref, err = normalizeRef(pos[0]); err != nil {
 			return err
 		}
 	default:
@@ -390,7 +390,7 @@ func cmdHeartbeat(args []string) error {
 	if ttl < 0 {
 		return o.fail("--ttl must be positive")
 	}
-	hookMode := quiet && id == 0
+	hookMode := quiet && ref == ""
 	s, err := openStore()
 	if err != nil {
 		if hookMode {
@@ -399,7 +399,7 @@ func cmdHeartbeat(args []string) error {
 		return err
 	}
 	defer s.Close()
-	held, err := s.Heartbeat(o.who(), id, ttl)
+	held, err := s.Heartbeat(o.who(), ref, ttl)
 	if err != nil {
 		if hookMode {
 			return nil

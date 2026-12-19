@@ -147,15 +147,15 @@ func (o *opts) fail(format string, a ...any) error {
 	return errUsageShown
 }
 
-func (o *opts) parseID(args []string) (int64, error) {
+func (o *opts) parseID(args []string) (string, error) {
 	pos, err := o.parse(args)
 	if err != nil {
-		return 0, err
+		return "", err
 	}
 	if len(pos) != 1 {
-		return 0, o.fail("expected exactly one task id")
+		return "", o.fail("expected exactly one task id")
 	}
-	return parseRef(pos[0])
+	return normalizeRef(pos[0])
 }
 
 func (o *opts) emit(v any, human func()) error {

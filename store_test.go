@@ -1,10 +1,12 @@
 package main
 
 import (
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
@@ -30,7 +32,7 @@ func newStore(t *testing.T) (*Store, string) {
 	return s, path
 }
 
-func mustCreate(t *testing.T, s *Store, title string, prio int, needs ...int64) *Issue {
+func mustCreate(t *testing.T, s *Store, title string, prio int, needs ...string) *Issue {
 	t.Helper()
 	is, err := s.Create(title, "", prio, needs)
 	if err != nil {
@@ -50,31 +52,31 @@ func ids(issues []*Issue) string {
 func TestReadyFollowsDependencies(t *testing.T) {
 	s, _ := newStore(t)
 	a := mustCreate(t, s, "design schema", 2)
-	b := mustCreate(t, s, "implement api", 2, a.num)
-	mustCreate(t, s, "write e2e tests", 2, b.num)
-	mustCreate(t, s, "urgent fix", 0)
+	b := mustCreate(t, s, "implement api", 2, a.ID)
+	mustCreate(t, s, "write e2e tests", 2, b.ID)
+	u := mustCreate(t, s, "urgent fix", 0)
 
 	ready, _, err := s.Ready(grace)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := ids(ready); got != "mt-4,mt-1" {
-		t.Fatalf("ready = %s, want mt-4,mt-1 (priority first, blocked ones hidden)", got)
+	if got, want := ids(ready), ids([]*Issue{u, a}); got != want {
+		t.Fatalf("ready = %s, want %s (priority first, blocked ones hidden)", got, want)
 	}
 
-	if _, err := s.Claim(a.num, "w1", ttl); err != nil {
+	if _, err := s.Claim(a.ID, "w1", ttl); err != nil {
 		t.Fatal(err)
 	}
-	_, unblocked, err := s.CloseIssue(a.num, "w1", "done", false)
+	_, unblocked, err := s.CloseIssue(a.ID, "w1", "done", false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := ids(unblocked); got != "mt-2" {
-		t.Fatalf("unblocked = %s, want mt-2", got)
+	if got := ids(unblocked); got != b.ID {
+		t.Fatalf("unblocked = %s, want %s", got, b.ID)
 	}
 	ready, _, _ = s.Ready(grace)
-	if got := ids(ready); got != "mt-4,mt-2" {
-		t.Fatalf("ready after close = %s, want mt-4,mt-2", got)
+	if got, want := ids(ready), ids([]*Issue{u, b}); got != want {
+		t.Fatalf("ready after close = %s, want %s", got, want)
 	}
 }
 
@@ -144,7 +146,7 @@ func TestClaimOneTaskHasOneWinner(t *testing.T) {
 				return
 			}
 			defer ws.Close()
-			if _, err := ws.Claim(is.num, name, ttl); err == nil {
+			if _, err := ws.Claim(is.ID, name, ttl); err == nil {
 				wins <- name
 			}
 		}(fmt.Sprintf("w%d", w))
@@ -159,19 +161,19 @@ func TestClaimOneTaskHasOneWinner(t *testing.T) {
 func TestClaimRefusesBlockedAndTaken(t *testing.T) {
 	s, _ := newStore(t)
 	a := mustCreate(t, s, "first", 2)
-	b := mustCreate(t, s, "second", 2, a.num)
+	b := mustCreate(t, s, "second", 2, a.ID)
 
-	if _, err := s.Claim(b.num, "w1", ttl); err == nil || !strings.Contains(err.Error(), "blocked by mt-1") {
-		t.Fatalf("claim of blocked task: err = %v, want blocked by mt-1", err)
+	if _, err := s.Claim(b.ID, "w1", ttl); err == nil || !strings.Contains(err.Error(), "blocked by "+a.ID) {
+		t.Fatalf("claim of blocked task: err = %v, want blocked by %s", err, a.ID)
 	}
-	if _, err := s.Claim(a.num, "w1", ttl); err != nil {
+	if _, err := s.Claim(a.ID, "w1", ttl); err != nil {
 		t.Fatal(err)
 	}
 	// Not idempotent on purpose: agents that share an actor name still exclude each other.
-	if _, err := s.Claim(a.num, "w1", ttl); err == nil {
+	if _, err := s.Claim(a.ID, "w1", ttl); err == nil {
 		t.Fatal("second claim of the same task succeeded")
 	}
-	if _, _, err := s.CloseIssue(a.num, "w2", "", false); err == nil {
+	if _, _, err := s.CloseIssue(a.ID, "w2", "", false); err == nil {
 		t.Fatal("another actor closed a claimed task without --force")
 	}
 }
@@ -182,7 +184,7 @@ func TestLeaseExpiryAndReclaim(t *testing.T) {
 	s.now = func() time.Time { return now }
 	is := mustCreate(t, s, "long job", 2)
 	now = now.Add(time.Hour)
-	got, err := s.Claim(is.num, "w1", ttl)
+	got, err := s.Claim(is.ID, "w1", ttl)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -193,7 +195,7 @@ func TestLeaseExpiryAndReclaim(t *testing.T) {
 
 	for i := 0; i < 5; i++ {
 		now = now.Add(20 * time.Minute)
-		if _, err := s.Heartbeat("w1", 0, 0); err != nil {
+		if _, err := s.Heartbeat("w1", "", 0); err != nil {
 			t.Fatal(err)
 		}
 		if got, _ := s.Reclaim(grace); len(got) != 0 {
@@ -211,7 +213,7 @@ func TestLeaseExpiryAndReclaim(t *testing.T) {
 		t.Fatal(err)
 	}
 	if len(reclaimed) != 1 || reclaimed[0].PreviousOwner != "w1" {
-		t.Fatalf("reclaimed = %+v, want mt-1 from w1", reclaimed)
+		t.Fatalf("reclaimed = %+v, want %s from w1", reclaimed, is.ID)
 	}
 	if next == nil || next.ID != is.ID || next.Assignee != "w2" {
 		t.Fatalf("w2 claimed %+v, want %s", next, is.ID)
@@ -220,15 +222,15 @@ func TestLeaseExpiryAndReclaim(t *testing.T) {
 		t.Fatalf("started_at = %v, want the time of the new claim %v", next.StartedAt, now)
 	}
 	now = now.Add(25 * time.Minute)
-	done, _, err := s.CloseIssue(is.num, "w2", "done", false)
+	done, _, err := s.CloseIssue(is.ID, "w2", "done", false)
 	if err != nil || done.ClosedAt.Sub(*done.StartedAt) != 25*time.Minute {
 		t.Fatalf("closed %+v, %v; want 25m between start and close", done, err)
 	}
 
-	if _, err := s.Heartbeat("w1", is.num, 0); err == nil || !strings.Contains(err.Error(), "stop working") {
+	if _, err := s.Heartbeat("w1", is.ID, 0); err == nil || !strings.Contains(err.Error(), "stop working") {
 		t.Fatalf("stale owner heartbeat: err = %v, want a stop message", err)
 	}
-	if held, err := s.Heartbeat("w1", 0, 0); err != nil || len(held) != 0 {
+	if held, err := s.Heartbeat("w1", "", 0); err != nil || len(held) != 0 {
 		t.Fatalf("stale owner bulk heartbeat = %v, %v; want none, nil", held, err)
 	}
 }
@@ -238,18 +240,18 @@ func TestHeartbeatTTL(t *testing.T) {
 	now := time.Unix(1_800_000_000, 0)
 	s.now = func() time.Time { return now }
 	is := mustCreate(t, s, "job", 2)
-	if _, err := s.Claim(is.num, "w1", 2*time.Hour); err != nil {
+	if _, err := s.Claim(is.ID, "w1", 2*time.Hour); err != nil {
 		t.Fatal(err)
 	}
 	now = now.Add(time.Hour)
-	held, err := s.Heartbeat("w1", is.num, 0)
+	held, err := s.Heartbeat("w1", is.ID, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if want := now.Add(2 * time.Hour).UTC(); !held[0].LeaseExpiresAt.Equal(want) {
 		t.Fatalf("lease = %v, want %v (heartbeat keeps the claim's own length)", held[0].LeaseExpiresAt, want)
 	}
-	held, _ = s.Heartbeat("w1", is.num, 5*time.Minute)
+	held, _ = s.Heartbeat("w1", is.ID, 5*time.Minute)
 	if want := now.Add(5 * time.Minute).UTC(); !held[0].LeaseExpiresAt.Equal(want) {
 		t.Fatalf("lease = %v, want %v after --ttl 5m", held[0].LeaseExpiresAt, want)
 	}
@@ -258,16 +260,16 @@ func TestHeartbeatTTL(t *testing.T) {
 func TestReleaseAndReopen(t *testing.T) {
 	s, _ := newStore(t)
 	is := mustCreate(t, s, "job", 2)
-	s.Claim(is.num, "w1", ttl)
-	if _, err := s.Release(is.num, "w2", false); err == nil {
+	s.Claim(is.ID, "w1", ttl)
+	if _, err := s.Release(is.ID, "w2", false); err == nil {
 		t.Fatal("another actor released a claim without --force")
 	}
-	got, err := s.Release(is.num, "w1", false)
+	got, err := s.Release(is.ID, "w1", false)
 	if err != nil || got.Status != statusOpen || got.Assignee != "" {
 		t.Fatalf("release = %+v, %v", got, err)
 	}
-	s.CloseIssue(is.num, "w1", "done", false)
-	got, err = s.Reopen(is.num)
+	s.CloseIssue(is.ID, "w1", "done", false)
+	got, err = s.Reopen(is.ID)
 	if err != nil || got.Status != statusOpen || got.ClosedAt != nil {
 		t.Fatalf("reopen = %+v, %v", got, err)
 	}
@@ -276,21 +278,21 @@ func TestReleaseAndReopen(t *testing.T) {
 func TestDependencyCycleRejected(t *testing.T) {
 	s, _ := newStore(t)
 	a := mustCreate(t, s, "a", 2)
-	b := mustCreate(t, s, "b", 2, a.num)
-	c := mustCreate(t, s, "c", 2, b.num)
-	if err := s.AddDep(a.num, c.num); err == nil || !strings.Contains(err.Error(), "cycle") {
+	b := mustCreate(t, s, "b", 2, a.ID)
+	c := mustCreate(t, s, "c", 2, b.ID)
+	if err := s.AddDep(a.ID, c.ID); err == nil || !strings.Contains(err.Error(), "cycle") {
 		t.Fatalf("a -> c with c -> b -> a: err = %v, want a cycle error", err)
 	}
-	if err := s.AddDep(a.num, a.num); err == nil {
+	if err := s.AddDep(a.ID, a.ID); err == nil {
 		t.Fatal("self dependency accepted")
 	}
-	if err := s.AddDep(a.num, 99); err == nil {
+	if err := s.AddDep(a.ID, "mt-99"); err == nil {
 		t.Fatal("dependency on a missing task accepted")
 	}
-	if err := s.RemoveDep(b.num, a.num); err != nil {
+	if err := s.RemoveDep(b.ID, a.ID); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.AddDep(a.num, c.num); err != nil {
+	if err := s.AddDep(a.ID, c.ID); err != nil {
 		t.Fatalf("after removing b -> a the edge is legal: %v", err)
 	}
 }
@@ -303,12 +305,12 @@ func TestListSortByTime(t *testing.T) {
 	now = now.Add(time.Minute)
 	high := mustCreate(t, s, "new, urgent", 0)
 	now = now.Add(time.Minute)
-	s.Claim(high.num, "w1", ttl)
+	s.Claim(high.ID, "w1", ttl)
 
 	for sort, want := range map[string]string{
-		"":        "mt-2,mt-1",
-		"created": "mt-1,mt-2",
-		"started": "mt-2,mt-1",
+		"":        high.ID + "," + low.ID,
+		"created": low.ID + "," + high.ID,
+		"started": high.ID + "," + low.ID,
 	} {
 		got, err := s.List(ListFilter{Sort: sort})
 		if err != nil || ids(got) != want {
@@ -318,7 +320,6 @@ func TestListSortByTime(t *testing.T) {
 	if _, err := s.List(ListFilter{Sort: "bogus"}); err == nil {
 		t.Error("unknown sort accepted")
 	}
-	_ = low
 }
 
 func TestMemories(t *testing.T) {
@@ -403,15 +404,196 @@ func TestWriteAgentsSection(t *testing.T) {
 	}
 }
 
-func TestParseRef(t *testing.T) {
-	for in, want := range map[string]int64{"mt-12": 12, "12": 12, "MT-3": 3, "#7": 7} {
-		if got, err := parseRef(in); err != nil || got != want {
-			t.Errorf("parseRef(%q) = %d, %v; want %d", in, got, err, want)
+func TestNormalizeRef(t *testing.T) {
+	for in, want := range map[string]string{
+		"mt-12": "mt-12", "12": "mt-12", "MT-3": "mt-3", "#7": "mt-7",
+		" mt-K3XQ7D ": "mt-k3xq7d", "K3XQ7D": "mt-k3xq7d", "#k3xq7d": "mt-k3xq7d",
+	} {
+		if got, err := normalizeRef(in); err != nil || got != want {
+			t.Errorf("normalizeRef(%q) = %q, %v; want %q", in, got, err, want)
 		}
 	}
-	for _, in := range []string{"", "mt-", "0", "-1", "abc"} {
-		if _, err := parseRef(in); err == nil {
-			t.Errorf("parseRef(%q) succeeded", in)
+	for _, in := range []string{"", "  ", "mt-", "#", "#mt-"} {
+		if got, err := normalizeRef(in); err == nil {
+			t.Errorf("normalizeRef(%q) = %q, want an error", in, got)
 		}
+	}
+}
+
+var refPattern = regexp.MustCompile(`^mt-[a-z2-7]{6}$`)
+
+func TestNewRefsResolveInAnyForm(t *testing.T) {
+	s, _ := newStore(t)
+	is := mustCreate(t, s, "job", 2)
+	if !refPattern.MatchString(is.ID) {
+		t.Fatalf("ref %q does not match %s", is.ID, refPattern)
+	}
+	suffix := strings.TrimPrefix(is.ID, "mt-")
+	for _, in := range []string{"MT-" + strings.ToUpper(suffix), "#" + suffix, suffix} {
+		ref, err := normalizeRef(in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, err := s.Get(ref); err != nil || got.ID != is.ID {
+			t.Errorf("Get(%q) = %v, %v; want %s", in, got, err, is.ID)
+		}
+	}
+	if _, err := s.Get("mt-zzzzzz"); err == nil || err.Error() != "mt-zzzzzz not found" {
+		t.Fatalf("Get of a missing ref: err = %v", err)
+	}
+}
+
+func TestCreateRetriesOnRefCollision(t *testing.T) {
+	s, _ := newStore(t)
+	orig := newRef
+	t.Cleanup(func() { newRef = orig })
+	calls := 0
+	newRef = func() string {
+		calls++
+		if calls <= 2 {
+			return "mt-aaaaaa"
+		}
+		return orig()
+	}
+	a := mustCreate(t, s, "first", 2)
+	b := mustCreate(t, s, "second", 2)
+	if a.ID != "mt-aaaaaa" || b.ID == a.ID || !refPattern.MatchString(b.ID) || calls != 3 {
+		t.Fatalf("refs %s, %s after %d calls; want mt-aaaaaa, then a fresh ref on the third call", a.ID, b.ID, calls)
+	}
+}
+
+func schemaOf(t *testing.T, s *Store) string {
+	t.Helper()
+	rows, err := s.db.Query("SELECT type, name, COALESCE(sql, '') FROM sqlite_master ORDER BY type, name")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var typ, name, text string
+		if err := rows.Scan(&typ, &name, &text); err != nil {
+			t.Fatal(err)
+		}
+		out = append(out, typ+" "+name+": "+text)
+	}
+	return strings.Join(out, "\n")
+}
+
+func userVersion(t *testing.T, s *Store) int {
+	t.Helper()
+	var v int
+	if err := s.db.QueryRow("PRAGMA user_version").Scan(&v); err != nil {
+		t.Fatal(err)
+	}
+	return v
+}
+
+func writeV2(t *testing.T, path string, stmts ...string) {
+	t.Helper()
+	v2, err := os.ReadFile("testdata/schema_v2.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	old, err := sql.Open("sqlite", path+"?_pragma=journal_mode(WAL)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer old.Close()
+	for _, q := range append([]string{string(v2)}, stmts...) {
+		if _, err := old.Exec(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestConcurrentOpensMigrateOnce(t *testing.T) {
+	path := filepath.Join(t.TempDir(), dbName)
+	writeV2(t, path)
+	var wg sync.WaitGroup
+	for w := 0; w < 8; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			s, err := OpenStore(path)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			s.Close()
+		}()
+	}
+	wg.Wait()
+}
+
+func TestMigrateFromSchema2(t *testing.T) {
+	now := time.Unix(1_800_000_000, 0)
+	path := filepath.Join(t.TempDir(), dbName)
+	n, lease := now.Unix(), now.Add(time.Hour).Unix()
+	writeV2(t, path,
+		fmt.Sprintf(`INSERT INTO issues (title, priority, created_at, updated_at) VALUES
+			('design', 2, %[1]d, %[1]d), ('api', 2, %[1]d, %[1]d), ('urgent', 0, %[1]d, %[1]d)`, n),
+		fmt.Sprintf(`INSERT INTO issues (title, priority, status, assignee, lease_expires_at, lease_ttl, started_at, created_at, updated_at)
+			VALUES ('held', 1, 'in_progress', 'w1', %d, 1800, %d, %d, %d)`, lease, n, n, n),
+		`INSERT INTO deps (issue_id, depends_on_id) VALUES (2, 1)`)
+
+	s, err := OpenStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.now = func() time.Time { return now }
+	if v := userVersion(t, s); v != 3 {
+		t.Fatalf("user_version = %d, want 3", v)
+	}
+	fresh, _ := newStore(t)
+	if got, want := schemaOf(t, s), schemaOf(t, fresh); got != want {
+		t.Fatalf("migrated schema differs from a fresh one:\n%s\n---\n%s", got, want)
+	}
+	all, err := s.List(ListFilter{All: true, Sort: "created"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := ids(all); got != "mt-1,mt-2,mt-3,mt-4" {
+		t.Fatalf("refs = %s, want mt-1,mt-2,mt-3,mt-4", got)
+	}
+	if all[1].BlockedBy == nil || all[1].BlockedBy[0] != "mt-1" {
+		t.Fatalf("mt-2 blocked_by = %v, want [mt-1]", all[1].BlockedBy)
+	}
+	d, err := s.Get("mt-2")
+	if err != nil || len(d.DependsOn) != 1 || d.DependsOn[0].ID != "mt-1" {
+		t.Fatalf("mt-2 depends_on = %+v, %v; want mt-1", d, err)
+	}
+	d, err = s.Get("mt-1")
+	if err != nil || len(d.Blocks) != 1 || d.Blocks[0].ID != "mt-2" {
+		t.Fatalf("mt-1 blocks = %+v, %v; want mt-2", d, err)
+	}
+	ready, _, err := s.Ready(grace)
+	if err != nil || ids(ready) != "mt-3,mt-1" {
+		t.Fatalf("ready = %s, %v; want mt-3,mt-1", ids(ready), err)
+	}
+	if _, err := s.Claim("mt-3", "w2", ttl); err != nil {
+		t.Fatal(err)
+	}
+	held, err := s.Heartbeat("w1", "mt-4", 0)
+	if want := now.Add(30 * time.Minute).UTC(); err != nil || len(held) != 1 || !held[0].LeaseExpiresAt.Equal(want) {
+		t.Fatalf("heartbeat mt-4 = %+v, %v; want lease until %v", held, err, want)
+	}
+	is := mustCreate(t, s, "new", 2, "mt-1")
+	if !refPattern.MatchString(is.ID) || len(is.BlockedBy) != 1 || is.BlockedBy[0] != "mt-1" {
+		t.Fatalf("new task = %+v, want a new-format ref blocked by mt-1", is)
+	}
+	before := schemaOf(t, s)
+	s.Close()
+
+	again, err := OpenStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer again.Close()
+	if v := userVersion(t, again); v != 3 || schemaOf(t, again) != before {
+		t.Fatalf("second open changed the database (user_version %d)", v)
+	}
+	if all, _ := again.List(ListFilter{All: true, Sort: "created"}); ids(all) != "mt-1,mt-2,mt-3,mt-4,"+is.ID {
+		t.Fatalf("refs after reopening = %s", ids(all))
 	}
 }
