@@ -490,34 +490,35 @@ func cmdRemember(args []string) error {
 	if err != nil {
 		return err
 	}
-	return o.emit(m, func() { fmt.Printf("remembered #%d\n", m.ID) })
+	return o.emit(m, func() { fmt.Println("remembered", m.ID) })
 }
 
 func cmdForget(args []string) error {
-	o := newOpts("forget", "<key|number>")
+	o := newOpts("forget", "<key|id>")
 	pos, err := o.parse(args)
 	if err != nil {
 		return err
 	}
 	if len(pos) != 1 {
-		return o.fail("expected one memory key or number")
+		return o.fail("expected one memory key or id")
 	}
 	s, err := openStore()
 	if err != nil {
 		return err
 	}
 	defer s.Close()
-	if err := s.Forget(pos[0]); err != nil {
+	ref, err := s.Forget(pos[0])
+	if err != nil {
 		return err
 	}
-	return o.emit(map[string]string{"forgot": pos[0]}, func() { fmt.Println("forgot", pos[0]) })
+	return o.emit(map[string]string{"forgot": ref}, func() { fmt.Println("forgot", ref) })
 }
 
 func memoryLine(m Memory) string {
 	if m.Key != "" {
-		return fmt.Sprintf("#%d [%s] %s", m.ID, m.Key, m.Text)
+		return fmt.Sprintf("%s [%s] %s", m.ID, m.Key, m.Text)
 	}
-	return fmt.Sprintf("#%d %s", m.ID, m.Text)
+	return fmt.Sprintf("%s %s", m.ID, m.Text)
 }
 
 func cmdMemories(args []string) error {

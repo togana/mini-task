@@ -42,7 +42,7 @@ var commands = []command{
 	{"release", "<id>", "give a claimed task back", cmdRelease},
 	{"reclaim", "", "take back tasks whose worker stopped heartbeating", cmdReclaim},
 	{"remember", "<text>", "store a durable project fact", cmdRemember},
-	{"forget", "<key|number>", "delete a memory", cmdForget},
+	{"forget", "<key|id>", "forget a memory", cmdForget},
 	{"memories", "", "list memories", cmdMemories},
 	{"where", "", "show which database and actor are in effect", cmdWhere},
 }
