@@ -1,5 +1,11 @@
 # Changelog
 
+## [v0.2.0](https://github.com/togana/mini-task/compare/v0.1.1...v0.2.0) - 2026-12-19
+
+- chore: mini-task 自身でも mini-task でタスクを管理する by @togana in https://github.com/togana/mini-task/pull/7
+- feat(store): タスク ID をマシン間でぶつからない ref にする by @togana in https://github.com/togana/mini-task/pull/9
+- feat(sync): JSONL と専用ブランチでタスクと記憶をマシン間で共有する by @togana in https://github.com/togana/mini-task/pull/10
+
 ## [v0.1.1](https://github.com/togana/mini-task/compare/v0.1.0...v0.1.1) - 2026-12-19
 
 - chore: mise で Go 1.27.5 を指定 by @togana in https://github.com/togana/mini-task/pull/4
