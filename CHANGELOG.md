@@ -1,5 +1,10 @@
 # Changelog
 
+## [v0.1.1](https://github.com/togana/mini-task/compare/v0.1.0...v0.1.1) - 2026-12-19
+
+- chore: mise で Go 1.27.5 を指定 by @togana in https://github.com/togana/mini-task/pull/4
+- refactor(store): 使われない互換処理・重複・言い直しのコメントを消す by @togana in https://github.com/togana/mini-task/pull/6
+
 ## [v0.1.0](https://github.com/togana/mini-task/commits/v0.1.0) - 2026-12-19
 
 - ci: tagpr でリリースし、go install で配る流れを追加 by @togana in https://github.com/togana/mini-task/pull/1
