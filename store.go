@@ -54,12 +54,8 @@ PRAGMA user_version = 2;
 
 const schemaVersion = 2
 
-// openBlocker is true for an issue that still has an unfinished dependency.
-// It expects the outer row to be reachable as "issues" or the given alias.
-func openBlocker(alias string) string {
-	return `EXISTS (SELECT 1 FROM deps d JOIN issues b ON b.id = d.depends_on_id
-		WHERE d.issue_id = ` + alias + `.id AND b.status <> 'closed')`
-}
+const hasOpenBlocker = `EXISTS (SELECT 1 FROM deps d JOIN issues b ON b.id = d.depends_on_id
+	WHERE d.issue_id = issues.id AND b.status <> 'closed')`
 
 const issueCols = `id, title, description, status, priority, assignee,
 	lease_expires_at, lease_ttl, started_at, created_at, updated_at, closed_at, close_reason`
@@ -160,33 +156,12 @@ func OpenStore(path string) (*Store, error) {
 		return nil, fmt.Errorf("%s was written by a newer mini-task (schema %d, this binary knows %d)", path, v, schemaVersion)
 	}
 	if v < schemaVersion {
-		if err := s.inTx(migrate); err != nil {
+		if err := s.inTx(func(tx *sql.Tx) error { _, err := tx.Exec(schema); return err }); err != nil {
 			db.Close()
 			return nil, fmt.Errorf("prepare schema: %w", err)
 		}
 	}
 	return s, nil
-}
-
-// migrate brings a new or older database to schemaVersion. It re-reads the
-// version inside the transaction, so two processes racing to migrate do the
-// work once.
-func migrate(tx *sql.Tx) error {
-	var v int
-	if err := tx.QueryRow("PRAGMA user_version").Scan(&v); err != nil {
-		return err
-	}
-	if v == 0 {
-		_, err := tx.Exec(schema)
-		return err
-	}
-	if v == 1 {
-		if _, err := tx.Exec("ALTER TABLE issues ADD COLUMN started_at INTEGER"); err != nil {
-			return err
-		}
-	}
-	_, err := tx.Exec(fmt.Sprintf("PRAGMA user_version = %d", schemaVersion))
-	return err
 }
 
 func (s *Store) Close() error { return s.db.Close() }
@@ -255,30 +230,7 @@ func getIssue(q dbtx, id int64) (*Issue, error) {
 	if err != nil {
 		return nil, err
 	}
-	blockers, err := openBlockers(q, id)
-	if err != nil {
-		return nil, err
-	}
-	is.BlockedBy = blockers
-	return is, nil
-}
-
-func openBlockers(q dbtx, id int64) ([]string, error) {
-	rows, err := q.Query(`SELECT b.id FROM deps d JOIN issues b ON b.id = d.depends_on_id
-		WHERE d.issue_id = ? AND b.status <> 'closed' ORDER BY b.id`, id)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []string
-	for rows.Next() {
-		var n int64
-		if err := rows.Scan(&n); err != nil {
-			return nil, err
-		}
-		out = append(out, ref(n))
-	}
-	return out, rows.Err()
+	return is, annotate(q, []*Issue{is})
 }
 
 // annotate fills BlockedBy for a list of issues with one query.
@@ -471,7 +423,7 @@ func (s *Store) CloseIssue(id int64, actor, reason string, force bool) (*Issue, 
 		}
 		unblocked, err = queryIssues(tx, `SELECT `+issueCols+` FROM issues WHERE status = 'open'
 			AND EXISTS (SELECT 1 FROM deps x WHERE x.issue_id = issues.id AND x.depends_on_id = ?)
-			AND NOT `+openBlocker("issues")+` ORDER BY priority, id`, id)
+			AND NOT `+hasOpenBlocker+` ORDER BY priority, id`, id)
 		return err
 	})
 	return out, unblocked, err
@@ -545,9 +497,7 @@ func (s *Store) RemoveDep(id, dependsOn int64) error {
 
 // ---- ready work, claims and leases ----
 
-const readyQuery = `SELECT ` + issueCols + ` FROM issues WHERE status = 'open' AND NOT EXISTS (
-	SELECT 1 FROM deps d JOIN issues b ON b.id = d.depends_on_id
-	WHERE d.issue_id = issues.id AND b.status <> 'closed') ORDER BY priority, id`
+const readyQuery = `SELECT ` + issueCols + ` FROM issues WHERE status = 'open' AND NOT ` + hasOpenBlocker + ` ORDER BY priority, id`
 
 // reclaim returns in_progress tasks whose lease expired at least grace ago to
 // the open pool. The grace window keeps a briefly paused worker from being
@@ -606,7 +556,7 @@ func (s *Store) Ready(grace time.Duration) ([]*Issue, []Reclaimed, error) {
 func (s *Store) claim(tx dbtx, id int64, actor string, ttl time.Duration) (bool, error) {
 	now := s.now()
 	res, err := tx.Exec(`UPDATE issues SET status = 'in_progress', assignee = ?, lease_expires_at = ?, lease_ttl = ?,
-		started_at = ?, updated_at = ? WHERE id = ? AND status = 'open' AND NOT `+openBlocker("issues"),
+		started_at = ?, updated_at = ? WHERE id = ? AND status = 'open' AND NOT `+hasOpenBlocker,
 		actor, now.Add(ttl).Unix(), int64(ttl/time.Second), now.Unix(), now.Unix(), id)
 	if err != nil {
 		return false, err
@@ -618,9 +568,6 @@ func (s *Store) claim(tx dbtx, id int64, actor string, ttl time.Duration) (bool,
 // Claim takes one specific task. Only an open, unblocked task can be claimed,
 // so of several workers racing for it exactly one succeeds.
 func (s *Store) Claim(id int64, actor string, ttl time.Duration) (*Issue, error) {
-	if actor == "" {
-		return nil, errors.New("actor must not be empty")
-	}
 	var out *Issue
 	err := s.inTx(func(tx *sql.Tx) error {
 		ok, err := s.claim(tx, id, actor, ttl)
@@ -650,9 +597,6 @@ func (s *Store) Claim(id int64, actor string, ttl time.Duration) (*Issue, error)
 // ClaimNext claims the highest-priority ready task, or returns nil when there
 // is none.
 func (s *Store) ClaimNext(actor string, ttl, grace time.Duration) (*Issue, []Reclaimed, error) {
-	if actor == "" {
-		return nil, nil, errors.New("actor must not be empty")
-	}
 	var out *Issue
 	var reclaimed []Reclaimed
 	err := s.inTx(func(tx *sql.Tx) (err error) {
@@ -742,8 +686,8 @@ func (s *Store) Release(id int64, actor string, force bool) (*Issue, error) {
 func (s *Store) Stats() (Stats, error) {
 	var st Stats
 	err := s.db.QueryRow(`SELECT
-		COALESCE(SUM(status = 'open' AND NOT `+openBlocker("issues")+`), 0),
-		COALESCE(SUM(status = 'open' AND `+openBlocker("issues")+`), 0),
+		COALESCE(SUM(status = 'open' AND NOT `+hasOpenBlocker+`), 0),
+		COALESCE(SUM(status = 'open' AND `+hasOpenBlocker+`), 0),
 		COALESCE(SUM(status = 'in_progress'), 0),
 		COALESCE(SUM(status = 'closed'), 0) FROM issues`).Scan(&st.Ready, &st.Blocked, &st.InProgress, &st.Closed)
 	return st, err

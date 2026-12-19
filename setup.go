@@ -172,11 +172,6 @@ func setupClaude(path string) ([]string, error) {
 		hooks[event] = append(entries, entry)
 		added = append(added, event+": "+command)
 	}
-	// Settings written by mini-task 0.1.0 used a prime hook that fails in a
-	// checkout without a database; upgrade it in place.
-	if entries, _ := hooks["SessionStart"].([]any); replaceHookCommand(entries, "mini-task prime", primeHook) {
-		added = append(added, "SessionStart: "+primeHook+" (replaces mini-task prime)")
-	}
 	add("SessionStart", "", primeHook)
 	add("PostToolUse", "*", "mini-task heartbeat --quiet")
 	if len(added) == 0 {
@@ -194,22 +189,6 @@ func setupClaude(path string) ([]string, error) {
 }
 
 const primeHook = "mini-task prime --hook"
-
-// replaceHookCommand rewrites every hook whose command is exactly old.
-func replaceHookCommand(entries []any, old, new string) bool {
-	replaced := false
-	for _, e := range entries {
-		entry, _ := e.(map[string]any)
-		inner, _ := entry["hooks"].([]any)
-		for _, h := range inner {
-			if hook, _ := h.(map[string]any); hook != nil && hook["command"] == old {
-				hook["command"] = new
-				replaced = true
-			}
-		}
-	}
-	return replaced
-}
 
 func hasHookCommand(entries []any, command string) bool {
 	for _, e := range entries {

@@ -29,30 +29,26 @@ type command struct {
 	run                 func(args []string) error
 }
 
-var commands []command
-
-func init() {
-	commands = []command{
-		{"init", "", "create the task database for this project", cmdInit},
-		{"setup", "claude", "install agent hooks (prime at session start, heartbeat while working)", cmdSetup},
-		{"prime", "", "print the workflow, your claimed tasks and project memories", cmdPrime},
-		{"create", "<title>", "add a task", cmdCreate},
-		{"show", "<id>", "show one task with its dependencies", cmdShow},
-		{"list", "", "list tasks (closed ones with --all)", cmdList},
-		{"update", "<id>", "change title, description or priority", cmdUpdate},
-		{"close", "<id>", "mark a task done", cmdClose},
-		{"reopen", "<id>", "reopen a closed task", cmdReopen},
-		{"dep", "add|rm <task> <blocker>", "make <task> wait for <blocker>", cmdDep},
-		{"ready", "", "list tasks nothing blocks; --claim takes the first one", cmdReady},
-		{"claim", "<id>", "take one specific task", cmdClaim},
-		{"heartbeat", "[id]", "keep your claims alive", cmdHeartbeat},
-		{"release", "<id>", "give a claimed task back", cmdRelease},
-		{"reclaim", "", "take back tasks whose worker stopped heartbeating", cmdReclaim},
-		{"remember", "<text>", "store a durable project fact", cmdRemember},
-		{"forget", "<key|number>", "delete a memory", cmdForget},
-		{"memories", "", "list memories", cmdMemories},
-		{"where", "", "show which database and actor are in effect", cmdWhere},
-	}
+var commands = []command{
+	{"init", "", "create the task database for this project", cmdInit},
+	{"setup", "claude", "install agent hooks (prime at session start, heartbeat while working)", cmdSetup},
+	{"prime", "", "print the workflow, your claimed tasks and project memories", cmdPrime},
+	{"create", "<title>", "add a task", cmdCreate},
+	{"show", "<id>", "show one task with its dependencies", cmdShow},
+	{"list", "", "list tasks (closed ones with --all)", cmdList},
+	{"update", "<id>", "change title, description or priority", cmdUpdate},
+	{"close", "<id>", "mark a task done", cmdClose},
+	{"reopen", "<id>", "reopen a closed task", cmdReopen},
+	{"dep", "add|rm <task> <blocker>", "make <task> wait for <blocker>", cmdDep},
+	{"ready", "", "list tasks nothing blocks; --claim takes the first one", cmdReady},
+	{"claim", "<id>", "take one specific task", cmdClaim},
+	{"heartbeat", "[id]", "keep your claims alive", cmdHeartbeat},
+	{"release", "<id>", "give a claimed task back", cmdRelease},
+	{"reclaim", "", "take back tasks whose worker stopped heartbeating", cmdReclaim},
+	{"remember", "<text>", "store a durable project fact", cmdRemember},
+	{"forget", "<key|number>", "delete a memory", cmdForget},
+	{"memories", "", "list memories", cmdMemories},
+	{"where", "", "show which database and actor are in effect", cmdWhere},
 }
 
 func main() { os.Exit(run(os.Args[1:])) }
