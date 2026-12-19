@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"slices"
 	"strings"
 	"testing"
@@ -227,8 +228,8 @@ func TestImportRefusesTwoLegacyTasksWithTheSameNumber(t *testing.T) {
 	a.Remember("k", "kept")
 	before := export(t, a)
 	tb, mb, _ := b.Export()
-	if _, err := a.Import(tb, mb); err == nil || !strings.Contains(err.Error(), "mt-1 ") {
-		t.Fatalf("err = %v, want one naming mt-1", err)
+	if _, err := a.Import(tb, mb); !errors.Is(err, errLegacyRefClash) || !strings.Contains(err.Error(), "mt-1 ") {
+		t.Fatalf("err = %v, want the legacy clash naming mt-1", err)
 	}
 	if after := export(t, a); after != before {
 		t.Fatalf("a failed import changed the database:\n%s\nwant\n%s", after, before)

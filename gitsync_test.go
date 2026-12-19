@@ -2,11 +2,13 @@ package main
 
 import (
 	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func git(t *testing.T, dir string, args ...string) string {
@@ -210,5 +212,111 @@ func TestQuietSyncWaitsForTheBranch(t *testing.T) {
 	git(t, dir, "remote", "remove", "origin")
 	if _, err := syncRepo(context.Background(), s, dir); err == nil {
 		t.Fatal("sync without an origin succeeded")
+	}
+}
+
+func TestClaimFromAnotherMachineUnderTheSameActorIsNotYours(t *testing.T) {
+	const actor = "mini-task"
+	origin := newOrigin(t)
+	xdir, x := newClone(t, origin)
+	ydir, y := newClone(t, origin)
+	closed := mustCreate(t, x, "closed on y", 2)
+	released := mustCreate(t, x, "released on y", 2)
+	edited := mustCreate(t, x, "edited on y", 2)
+	for _, is := range []*Issue{closed, released, edited} {
+		if _, err := x.Claim(is.ID, actor, ttl); err != nil {
+			t.Fatal(err)
+		}
+	}
+	syncOK(t, x, xdir)
+	syncOK(t, y, ydir)
+
+	if held, err := y.Heartbeat(actor, "", 0); err != nil || len(held) != 0 {
+		t.Fatalf("bulk heartbeat on y = %v, %v; want nothing held", ids(held), err)
+	}
+	if got, _ := y.Get(edited.ID); got.LeaseExpiresAt != nil {
+		t.Fatalf("bulk heartbeat on y put a lease on %s", edited.ID)
+	}
+	if _, err := y.Heartbeat(actor, edited.ID, 0); err == nil || !strings.Contains(err.Error(), "another machine") {
+		t.Fatalf("heartbeat %s on y: err = %v, want claimed on another machine", edited.ID, err)
+	}
+	if mine, _ := y.List(ListFilter{Status: statusInProgress, Assignee: actor, Leased: true}); len(mine) != 0 {
+		t.Fatalf("y lists %s as its own claims", ids(mine))
+	}
+	if _, _, err := y.CloseIssue(closed.ID, actor, "done", false); err == nil || !strings.Contains(err.Error(), "--force") {
+		t.Fatalf("close without --force on y: err = %v", err)
+	}
+	if _, err := y.Release(released.ID, actor, false); err == nil || !strings.Contains(err.Error(), "--force") {
+		t.Fatalf("release without --force on y: err = %v", err)
+	}
+	clockAt(y, time.Now().Add(24*time.Hour))
+	if _, rs, err := y.Ready(grace); err != nil || len(rs) != 0 {
+		t.Fatalf("ready on y reclaimed %+v, %v", rs, err)
+	}
+	if got, _ := y.Get(edited.ID); got.Status != statusInProgress || got.Assignee != actor {
+		t.Fatalf("%s on y = %+v, want still in progress", edited.ID, got)
+	}
+
+	title := "edited on y, renamed"
+	if _, err := y.Update(edited.ID, Changes{Title: &title}); err != nil {
+		t.Fatal(err)
+	}
+	syncOK(t, y, ydir)
+	syncOK(t, x, xdir)
+	got, _ := x.Get(edited.ID)
+	if got.Title != title || got.LeaseExpiresAt == nil {
+		t.Fatalf("%s on x = %+v, want y's title and x's lease", edited.ID, got)
+	}
+	if _, err := x.Heartbeat(actor, edited.ID, 0); err != nil {
+		t.Fatalf("heartbeat on x after y's edit: %v", err)
+	}
+	if mine, _ := x.List(ListFilter{Status: statusInProgress, Assignee: actor, Leased: true}); len(mine) != 3 {
+		t.Fatalf("x lists %s as its claims, want all three", ids(mine))
+	}
+
+	if _, _, err := y.CloseIssue(closed.ID, actor, "done", true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := y.Release(released.ID, actor, true); err != nil {
+		t.Fatal(err)
+	}
+	syncOK(t, y, ydir)
+	syncOK(t, x, xdir)
+	if held, err := x.Heartbeat(actor, "", 0); err != nil || ids(held) != edited.ID {
+		t.Fatalf("x holds %s, %v; want only %s", ids(held), err, edited.ID)
+	}
+	if _, err := x.Heartbeat(actor, released.ID, 0); err == nil || !strings.Contains(err.Error(), "status: open") {
+		t.Fatalf("heartbeat %s on x after y released it: err = %v", released.ID, err)
+	}
+}
+
+func TestQuietSyncReturnsTheLegacyClash(t *testing.T) {
+	origin := newOrigin(t)
+	xdir, x := newClone(t, origin)
+	ydir := filepath.Join(t.TempDir(), "clone")
+	git(t, filepath.Dir(ydir), "clone", "--quiet", origin, ydir)
+	dbDir := t.TempDir()
+	t.Setenv("MINI_TASK_DIR", dbDir)
+	y, err := OpenStore(filepath.Join(dbDir, dbName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer y.Close()
+	orig := newRef
+	t.Cleanup(func() { newRef = orig })
+	newRef = func() string { return "mt-1" }
+	clockAt(x, time.Unix(1_800_000_000, 0))
+	mustCreate(t, x, "x's first task", 2)
+	mustCreate(t, y, "y's first task", 2)
+	syncOK(t, x, xdir)
+	if _, err := syncRepo(context.Background(), y, ydir); !errors.Is(err, errLegacyRefClash) {
+		t.Fatalf("sync on y: err = %v, want the legacy clash", err)
+	}
+	if err := quietSync(ydir); !errors.Is(err, errLegacyRefClash) {
+		t.Fatalf("quiet sync on y: err = %v, want the legacy clash", err)
+	}
+	git(t, ydir, "remote", "set-url", "origin", filepath.Join(t.TempDir(), "gone.git"))
+	if err := quietSync(ydir); err == nil || errors.Is(err, errLegacyRefClash) {
+		t.Fatalf("quiet sync with an unreachable origin: err = %v, want another failure", err)
 	}
 }

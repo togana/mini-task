@@ -215,18 +215,20 @@ func syncRepo(ctx context.Context, s *Store, dir string) (*SyncResult, error) {
 }
 
 // quietSync is sync for hooks. It does nothing until this clone knows the
-// sync branch, and never reports a failure: a hook that prints or fails at
-// the end of every turn would get in the agent's way.
-func quietSync(dir string) {
+// sync branch. It returns sync's error for the caller to pick what to show:
+// a hook that prints or fails at the end of every turn would get in the
+// agent's way.
+func quietSync(dir string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), quietBudget)
 	defer cancel()
 	if _, err := (&gitRepo{dir: dir}).run(ctx, nil, "rev-parse", "--verify", "--quiet", syncTracking); err != nil {
-		return
+		return nil
 	}
 	s, err := openStore()
 	if err != nil {
-		return
+		return nil
 	}
 	defer s.Close()
-	syncRepo(ctx, s, dir)
+	_, err = syncRepo(ctx, s, dir)
+	return err
 }

@@ -439,6 +439,7 @@ func (s *Store) Get(ref string) (*IssueDetail, error) {
 type ListFilter struct {
 	Status   string
 	Assignee string
+	Leased   bool
 	All      bool
 	Sort     string
 }
@@ -463,6 +464,9 @@ func (s *Store) List(f ListFilter) ([]*Issue, error) {
 	}
 	if f.Assignee != "" {
 		where, args = append(where, "assignee = ?"), append(args, f.Assignee)
+	}
+	if f.Leased {
+		where = append(where, "lease_expires_at IS NOT NULL")
 	}
 	order, ok := listOrder[f.Sort]
 	if !ok {
@@ -527,11 +531,13 @@ func (s *Store) CloseIssue(ref, actor, reason string, force bool) (*Issue, []*Is
 		if err != nil {
 			return err
 		}
-		switch {
-		case is.Status == statusClosed:
+		if is.Status == statusClosed {
 			return fmt.Errorf("%s is already closed", is.ID)
-		case is.Status == statusInProgress && is.Assignee != actor && !force:
-			return fmt.Errorf("%s is claimed by %q, not by you (%q); use --force to close it anyway", is.ID, is.Assignee, actor)
+		}
+		if is.Status == statusInProgress && !force {
+			if err := notYours(is, actor, "close"); err != nil {
+				return err
+			}
 		}
 		now := s.now().Unix()
 		if _, err := tx.Exec(`UPDATE issues SET status = 'closed', closed_at = ?, close_reason = ?, `+bumpUpdated+`,
@@ -767,7 +773,7 @@ func (s *Store) ClaimNext(actor string, ttl, grace time.Duration) (*Issue, []Rec
 func (s *Store) Heartbeat(actor, ref string, ttl time.Duration) ([]*Issue, error) {
 	var out []*Issue
 	err := s.inTx(func(tx *sql.Tx) error {
-		held, heldArgs := "status = 'in_progress' AND assignee = ?", []any{actor}
+		held, heldArgs := "status = 'in_progress' AND assignee = ? AND lease_expires_at IS NOT NULL", []any{actor}
 		var id int64
 		if ref != "" {
 			var err error
@@ -789,7 +795,10 @@ func (s *Store) Heartbeat(actor, ref string, ttl time.Duration) ([]*Issue, error
 			if err != nil {
 				return err
 			}
-			if is.Status == statusInProgress {
+			switch {
+			case is.Status == statusInProgress && is.LeaseExpiresAt == nil:
+				return fmt.Errorf("%s is claimed by %q on another machine: stop working on it", is.ID, is.Assignee)
+			case is.Status == statusInProgress:
 				return fmt.Errorf("%s is held by %q, not by you (%q): stop working on it", is.ID, is.Assignee, actor)
 			}
 			return fmt.Errorf("%s is no longer yours (status: %s): stop working on it", is.ID, is.Status)
@@ -798,6 +807,19 @@ func (s *Store) Heartbeat(actor, ref string, ttl time.Duration) ([]*Issue, error
 		return err
 	})
 	return out, err
+}
+
+// A claim made on this machine always has a lease. An in_progress task
+// without one was claimed on another machine, even under the same actor name,
+// since the default actor is the checkout's folder name.
+func notYours(is *Issue, actor, verb string) error {
+	switch {
+	case is.Assignee != actor:
+		return fmt.Errorf("%s is claimed by %q, not by you (%q); use --force to %s it anyway", is.ID, is.Assignee, actor, verb)
+	case is.LeaseExpiresAt == nil:
+		return fmt.Errorf("%s is claimed by %q on another machine; use --force to %s it anyway", is.ID, is.Assignee, verb)
+	}
+	return nil
 }
 
 func (s *Store) Release(ref, actor string, force bool) (*Issue, error) {
@@ -814,8 +836,10 @@ func (s *Store) Release(ref, actor string, force bool) (*Issue, error) {
 		if is.Status != statusInProgress {
 			return fmt.Errorf("%s is not in progress (status: %s)", is.ID, is.Status)
 		}
-		if is.Assignee != actor && !force {
-			return fmt.Errorf("%s is claimed by %q, not by you (%q); use --force to release it anyway", is.ID, is.Assignee, actor)
+		if !force {
+			if err := notYours(is, actor, "release"); err != nil {
+				return err
+			}
 		}
 		if _, err := tx.Exec(`UPDATE issues SET `+backToOpen+`, `+bumpUpdated+` WHERE id = ?`, s.now().Unix(), id); err != nil {
 			return err

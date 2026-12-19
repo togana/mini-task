@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -595,8 +596,9 @@ func cmdPrime(args []string) error {
 	}
 	// Claude Code runs the hooks of one event in parallel, so a sync hook of
 	// its own could finish after prime has printed.
+	var syncErr error
 	if dir, err := os.Getwd(); hook && err == nil {
-		quietSync(dir)
+		syncErr = quietSync(dir)
 	}
 	s, err := openStore()
 	if err != nil {
@@ -610,7 +612,7 @@ func cmdPrime(args []string) error {
 	}
 	defer s.Close()
 	actor := o.who()
-	mine, err := s.List(ListFilter{Status: statusInProgress, Assignee: actor})
+	mine, err := s.List(ListFilter{Status: statusInProgress, Assignee: actor, Leased: true})
 	if err != nil {
 		return err
 	}
@@ -629,6 +631,11 @@ func cmdPrime(args []string) error {
 		Stats      Stats    `json:"stats"`
 	}{actor, mine, ms, st}
 	return o.emit(out, func() {
+		// Unlike a network failure, this one does not go away by itself, so
+		// sync would stay stopped without anyone noticing.
+		if errors.Is(syncErr, errLegacyRefClash) {
+			fmt.Printf("mini-task sync has stopped: %v. Run 'mini-task sync' for details.\n\n", syncErr)
+		}
 		fmt.Printf(workflow, actor)
 		fmt.Println("\n## Your claimed tasks")
 		fmt.Println()

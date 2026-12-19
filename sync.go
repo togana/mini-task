@@ -5,6 +5,7 @@ import (
 	"cmp"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"regexp"
 	"slices"
@@ -195,8 +196,11 @@ func parseLines[T any](name string, data []byte, ref func(T) string, at func(T) 
 
 var legacyRef = regexp.MustCompile(`^mt-[0-9]+$`)
 
+var errLegacyRefClash = errors.New("exists on both machines as different tasks (both databases numbered their tasks before random ids); nothing was imported")
+
 // A remote version equal to the local one leaves the row, and so the local
-// lease, alone.
+// lease, alone. A newer version of the claim this machine holds, such as an
+// edit made on another machine, keeps the lease too.
 func (s *Store) Import(tasks, memories []byte) (ImportResult, error) {
 	var res ImportResult
 	remoteTasks, err := parseLines("tasks.jsonl", tasks,
@@ -235,7 +239,7 @@ func importTasks(tx dbtx, remote map[string]versioned[taskRecord]) (int, []strin
 	for ref, r := range remote {
 		l, ok := local[ref]
 		if ok && legacyRef.MatchString(ref) && l.rec.CreatedAt != r.rec.CreatedAt {
-			return 0, nil, fmt.Errorf("%s exists on both machines as different tasks (both databases numbered their tasks before random ids); nothing was imported", ref)
+			return 0, nil, fmt.Errorf("%s %w", ref, errLegacyRefClash)
 		}
 		if !ok || newer(l, r) {
 			winners = append(winners, r.rec)
@@ -246,11 +250,15 @@ func importTasks(tx dbtx, remote map[string]versioned[taskRecord]) (int, []strin
 	})
 	for _, w := range winners {
 		if id, ok := ids[w.Ref]; ok {
-			_, err = tx.Exec(`UPDATE issues SET title = ?, description = ?, status = ?, priority = ?, assignee = ?,
-				started_at = ?, created_at = ?, updated_at = ?, closed_at = ?, close_reason = ?,
-				lease_expires_at = NULL, lease_ttl = NULL WHERE id = ?`,
-				w.Title, w.Description, w.Status, w.Priority, w.Assignee,
-				w.StartedAt, w.CreatedAt, w.UpdatedAt, w.ClosedAt, w.CloseReason, id)
+			const sameClaim = `status = 'in_progress' AND (status, assignee, started_at) IS (?, ?, ?)`
+			claim := []any{w.Status, w.Assignee, w.StartedAt}
+			_, err = tx.Exec(`UPDATE issues SET
+				lease_expires_at = CASE WHEN `+sameClaim+` THEN lease_expires_at END,
+				lease_ttl = CASE WHEN `+sameClaim+` THEN lease_ttl END,
+				title = ?, description = ?, status = ?, priority = ?, assignee = ?,
+				started_at = ?, created_at = ?, updated_at = ?, closed_at = ?, close_reason = ? WHERE id = ?`,
+				append(append(claim, claim...), w.Title, w.Description, w.Status, w.Priority, w.Assignee,
+					w.StartedAt, w.CreatedAt, w.UpdatedAt, w.ClosedAt, w.CloseReason, id)...)
 		} else {
 			err = tx.QueryRow(`INSERT INTO issues (ref, title, description, status, priority, assignee,
 				started_at, created_at, updated_at, closed_at, close_reason) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
