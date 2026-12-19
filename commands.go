@@ -8,8 +8,6 @@ import (
 	"time"
 )
 
-// ---- output helpers ----
-
 func line(is *Issue) string {
 	s := fmt.Sprintf("%-6s P%d  %-11s  %s", is.ID, is.Priority, is.Status, is.Title)
 	if is.Status == statusInProgress && is.Assignee != "" {
@@ -24,7 +22,6 @@ func line(is *Issue) string {
 	return s
 }
 
-// span prints a duration the way a person would say it: 45s, 12m, 3h05m, 2d4h.
 func span(d time.Duration) string {
 	switch {
 	case d < time.Minute:
@@ -56,7 +53,6 @@ func noteReclaimed(rs []Reclaimed) {
 	}
 }
 
-// refList is a repeatable, comma-separated list of task ids.
 type refList []int64
 
 func (r *refList) String() string { return "" }
@@ -70,8 +66,6 @@ func (r *refList) Set(v string) error {
 	}
 	return nil
 }
-
-// ---- tasks ----
 
 func cmdCreate(args []string) error {
 	o := newOpts("create", "<title>")
@@ -305,8 +299,6 @@ func cmdDep(args []string) error {
 	})
 }
 
-// ---- ready work, claims and leases ----
-
 func cmdReady(args []string) error {
 	o := newOpts("ready", "")
 	var claim bool
@@ -478,8 +470,6 @@ func cmdReclaim(args []string) error {
 	})
 }
 
-// ---- memories ----
-
 func cmdRemember(args []string) error {
 	o := newOpts("remember", "<text>")
 	var key string
@@ -554,8 +544,6 @@ func cmdMemories(args []string) error {
 		}
 	})
 }
-
-// ---- prime ----
 
 const workflow = `# mini-task
 

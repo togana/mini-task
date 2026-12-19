@@ -57,7 +57,6 @@ const schemaVersion = 2
 const hasOpenBlocker = `EXISTS (SELECT 1 FROM deps d JOIN issues b ON b.id = d.depends_on_id
 	WHERE d.issue_id = issues.id AND b.status <> 'closed')`
 
-// backToOpen returns a task to the open pool and drops its claim.
 const backToOpen = `status = 'open', assignee = '', lease_expires_at = NULL, lease_ttl = NULL, started_at = NULL`
 
 const issueCols = `id, title, description, status, priority, assignee,
@@ -92,7 +91,6 @@ type IssueDetail struct {
 	Blocks    []DepRef `json:"blocks"`
 }
 
-// Reclaimed describes a claim taken back from a worker that stopped heartbeating.
 type Reclaimed struct {
 	ID             string    `json:"id"`
 	Title          string    `json:"title"`
@@ -136,8 +134,6 @@ func parseRef(s string) (int64, error) {
 	return n, nil
 }
 
-// OpenStore opens the database, creating the schema on first use.
-//
 // Every transaction takes the write lock when it begins (_txlock=immediate), so
 // a read-then-write such as "find the next ready task and claim it" is
 // serialized across processes; busy_timeout makes the others wait their turn.
@@ -233,7 +229,6 @@ func getIssue(q dbtx, id int64) (*Issue, error) {
 	return is, annotate(q, []*Issue{is})
 }
 
-// annotate fills BlockedBy for a list of issues with one query.
 func annotate(q dbtx, issues []*Issue) error {
 	rows, err := q.Query(`SELECT d.issue_id, d.depends_on_id FROM deps d JOIN issues b ON b.id = d.depends_on_id
 		WHERE b.status <> 'closed' ORDER BY d.depends_on_id`)
@@ -254,8 +249,6 @@ func annotate(q dbtx, issues []*Issue) error {
 	}
 	return rows.Err()
 }
-
-// ---- issues ----
 
 func cleanTitle(title string) (string, error) {
 	t := strings.TrimSpace(title)
@@ -339,13 +332,11 @@ type ListFilter struct {
 	Status   string
 	Assignee string
 	All      bool
-	Sort     string // "" or "priority", "created", "started", "closed"
+	Sort     string
 }
 
 const byPriority = "CASE status WHEN 'in_progress' THEN 0 WHEN 'open' THEN 1 ELSE 2 END, priority, id"
 
-// listOrder maps a sort name to its ORDER BY. Time sorts are oldest first;
-// tasks without that time go last.
 var listOrder = map[string]string{
 	"":         byPriority,
 	"priority": byPriority,
@@ -416,8 +407,6 @@ func (s *Store) Update(id int64, c Changes) (*Issue, error) {
 	return out, err
 }
 
-// CloseIssue marks a task done and reports which tasks it unblocked. A task
-// another worker holds can only be closed with force.
 func (s *Store) CloseIssue(id int64, actor, reason string, force bool) (*Issue, []*Issue, error) {
 	var out *Issue
 	var unblocked []*Issue
@@ -468,8 +457,6 @@ func (s *Store) Reopen(id int64) (*Issue, error) {
 	return out, err
 }
 
-// ---- dependencies ----
-
 func addDep(tx dbtx, id, dependsOn int64) error {
 	if id == dependsOn {
 		return fmt.Errorf("%s cannot depend on itself", ref(id))
@@ -482,7 +469,6 @@ func addDep(tx dbtx, id, dependsOn int64) error {
 			return err
 		}
 	}
-	// Would dependsOn (directly or transitively) already wait for id?
 	var one int
 	err := tx.QueryRow(`WITH RECURSIVE up (id) AS (
 			SELECT ? UNION SELECT d.depends_on_id FROM deps d JOIN up ON d.issue_id = up.id)
@@ -513,8 +499,6 @@ func (s *Store) RemoveDep(id, dependsOn int64) error {
 		return nil
 	})
 }
-
-// ---- ready work, claims and leases ----
 
 const readyQuery = `SELECT ` + issueCols + ` FROM issues WHERE status = 'open' AND NOT ` + hasOpenBlocker + ` ORDER BY priority, id`
 
@@ -557,7 +541,6 @@ func (s *Store) Reclaim(grace time.Duration) ([]Reclaimed, error) {
 	return out, err
 }
 
-// Ready lists claimable tasks, first taking back claims of dead workers.
 func (s *Store) Ready(grace time.Duration) ([]*Issue, []Reclaimed, error) {
 	var issues []*Issue
 	var reclaimed []Reclaimed
@@ -612,8 +595,6 @@ func (s *Store) Claim(id int64, actor string, ttl time.Duration) (*Issue, error)
 	return out, err
 }
 
-// ClaimNext claims the highest-priority ready task, or returns nil when there
-// is none.
 func (s *Store) ClaimNext(actor string, ttl, grace time.Duration) (*Issue, []Reclaimed, error) {
 	var out *Issue
 	var reclaimed []Reclaimed
@@ -672,7 +653,6 @@ func (s *Store) Heartbeat(actor string, id int64, ttl time.Duration) ([]*Issue, 
 	return out, err
 }
 
-// Release gives a claimed task back to the open pool.
 func (s *Store) Release(id int64, actor string, force bool) (*Issue, error) {
 	var out *Issue
 	err := s.inTx(func(tx *sql.Tx) error {
@@ -705,8 +685,6 @@ func (s *Store) Stats() (Stats, error) {
 	return st, err
 }
 
-// ---- memories ----
-
 func (s *Store) Remember(key, text string) (*Memory, error) {
 	if strings.TrimSpace(text) == "" {
 		return nil, errors.New("memory text must not be empty")
@@ -738,7 +716,6 @@ func (s *Store) Remember(key, text string) (*Memory, error) {
 	return out, err
 }
 
-// Forget removes a memory by key, or by number when no key matches.
 func (s *Store) Forget(keyOrID string) error {
 	return s.inTx(func(tx *sql.Tx) error {
 		res, err := tx.Exec("DELETE FROM memories WHERE key = ?", keyOrID)

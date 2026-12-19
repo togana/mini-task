@@ -1,6 +1,3 @@
-// mini-task is a small dependency-aware task tracker for coding agents that
-// run in parallel on one machine. It is a plain CLI over one SQLite file:
-// nothing stays running between commands.
 package main
 
 import (
@@ -21,8 +18,7 @@ const (
 	dbName  = "tasks.db"
 )
 
-// errUsage means the flag package already printed what was wrong.
-var errUsage = errors.New("usage")
+var errUsageShown = errors.New("usage")
 
 type command struct {
 	name, args, summary string
@@ -74,7 +70,7 @@ func run(args []string) int {
 		switch {
 		case err == nil, errors.Is(err, flag.ErrHelp):
 			return 0
-		case errors.Is(err, errUsage):
+		case errors.Is(err, errUsageShown):
 			return 2
 		default:
 			fmt.Fprintln(os.Stderr, "mini-task:", err)
@@ -100,8 +96,6 @@ func usage(w io.Writer) {
 	fmt.Fprintln(w, "  MINI_TASK_TTL    lease length of a claim (default 30m)")
 	fmt.Fprintln(w, "  MINI_TASK_GRACE  how long after expiry a lease is taken back (default 10m)")
 }
-
-// ---- flags ----
 
 type opts struct {
 	fs    *flag.FlagSet
@@ -136,7 +130,7 @@ func (o *opts) parse(args []string) ([]string, error) {
 			if errors.Is(err, flag.ErrHelp) {
 				return nil, err
 			}
-			return nil, errUsage
+			return nil, errUsageShown
 		}
 		if o.fs.NArg() == 0 {
 			break
@@ -150,10 +144,9 @@ func (o *opts) parse(args []string) ([]string, error) {
 func (o *opts) fail(format string, a ...any) error {
 	fmt.Fprintf(os.Stderr, "mini-task %s: %s\n", o.name, fmt.Sprintf(format, a...))
 	o.fs.Usage()
-	return errUsage
+	return errUsageShown
 }
 
-// parseID parses the flags and the single task id a command expects.
 func (o *opts) parseID(args []string) (int64, error) {
 	pos, err := o.parse(args)
 	if err != nil {
@@ -165,7 +158,6 @@ func (o *opts) parseID(args []string) (int64, error) {
 	return parseRef(pos[0])
 }
 
-// emit prints v as JSON, or calls human for the plain-text form.
 func (o *opts) emit(v any, human func()) error {
 	if !o.json {
 		human()
@@ -176,8 +168,6 @@ func (o *opts) emit(v any, human func()) error {
 	return enc.Encode(v)
 }
 
-// ---- environment ----
-
 func gitOutput(args ...string) (string, bool) {
 	out, err := exec.Command("git", args...).Output()
 	if err != nil {
@@ -186,8 +176,6 @@ func gitOutput(args ...string) (string, bool) {
 	return strings.TrimSpace(string(out)), true
 }
 
-// worktreeRoot is the top of the checkout the command runs in, or the current
-// directory outside git.
 func worktreeRoot() (string, error) {
 	if top, ok := gitOutput("rev-parse", "--show-toplevel"); ok && top != "" {
 		return top, nil

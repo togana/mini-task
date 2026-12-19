@@ -191,7 +191,6 @@ func TestLeaseExpiryAndReclaim(t *testing.T) {
 	}
 	firstStart := now
 
-	// Heartbeats keep the lease alive well past the original expiry.
 	for i := 0; i < 5; i++ {
 		now = now.Add(20 * time.Minute)
 		if _, err := s.Heartbeat("w1", 0, 0); err != nil {
@@ -202,7 +201,6 @@ func TestLeaseExpiryAndReclaim(t *testing.T) {
 		}
 	}
 
-	// The worker dies. Inside the grace window nothing happens yet.
 	now = now.Add(ttl + grace - time.Second)
 	if got, _ := s.Reclaim(grace); len(got) != 0 {
 		t.Fatalf("reclaimed inside the grace window: %+v", got)
@@ -221,14 +219,12 @@ func TestLeaseExpiryAndReclaim(t *testing.T) {
 	if !next.StartedAt.Equal(now) || next.StartedAt.Equal(firstStart) {
 		t.Fatalf("started_at = %v, want the time of the new claim %v", next.StartedAt, now)
 	}
-	// Closing keeps the start time, so the time spent stays readable.
 	now = now.Add(25 * time.Minute)
 	done, _, err := s.CloseIssue(is.num, "w2", "done", false)
 	if err != nil || done.ClosedAt.Sub(*done.StartedAt) != 25*time.Minute {
 		t.Fatalf("closed %+v, %v; want 25m between start and close", done, err)
 	}
 
-	// The old owner learns it lost the task.
 	if _, err := s.Heartbeat("w1", is.num, 0); err == nil || !strings.Contains(err.Error(), "stop working") {
 		t.Fatalf("stale owner heartbeat: err = %v, want a stop message", err)
 	}
@@ -310,9 +306,9 @@ func TestListSortByTime(t *testing.T) {
 	s.Claim(high.num, "w1", ttl)
 
 	for sort, want := range map[string]string{
-		"":        "mt-2,mt-1", // in progress first
+		"":        "mt-2,mt-1",
 		"created": "mt-1,mt-2",
-		"started": "mt-2,mt-1", // never-started tasks last
+		"started": "mt-2,mt-1",
 	} {
 		got, err := s.List(ListFilter{Sort: sort})
 		if err != nil || ids(got) != want {

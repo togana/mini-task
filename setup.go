@@ -80,8 +80,6 @@ func cmdInit(args []string) error {
 	})
 }
 
-// writeAgentsSection adds the mini-task section to AGENTS.md, or replaces the
-// one a previous run wrote. Text outside the markers is left alone.
 func writeAgentsSection(path string) error {
 	old, err := os.ReadFile(path)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -133,13 +131,6 @@ func cmdSetup(args []string) error {
 	})
 }
 
-// setupClaude merges two hooks into a Claude Code settings file and returns
-// the ones it added:
-//
-//	SessionStart: mini-task prime --hook        (workflow and memories enter the context)
-//	PostToolUse:  mini-task heartbeat --quiet   (claims stay alive while the agent works)
-//
-// Other settings are kept. Hooks that are already present are not added twice.
 func setupClaude(path string) ([]string, error) {
 	cfg := map[string]any{}
 	data, err := os.ReadFile(path)
