@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"flag"
 	"fmt"
 	"os"
@@ -656,5 +657,43 @@ func cmdWhere(args []string) error {
 			fmt.Println("          (not created yet: run 'mini-task init')")
 		}
 		fmt.Println("actor:   ", o.who())
+	})
+}
+
+func cmdSync(args []string) error {
+	o := newOpts("sync", "")
+	var quiet bool
+	o.fs.BoolVar(&quiet, "quiet", false, "for hooks: do nothing until the sync branch exists, print nothing, never fail")
+	if _, err := o.parse(args); err != nil {
+		return err
+	}
+	dir, err := os.Getwd()
+	if quiet {
+		if err == nil {
+			quietSync(dir)
+		}
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	s, err := openStore()
+	if err != nil {
+		return err
+	}
+	defer s.Close()
+	res, err := syncRepo(context.Background(), s, dir)
+	if err != nil {
+		return err
+	}
+	return o.emit(res, func() {
+		for _, w := range res.Warnings {
+			fmt.Fprintln(os.Stderr, "warning:", w)
+		}
+		pushed := "origin/mini-task-sync is up to date"
+		if res.Pushed {
+			pushed = "pushed " + res.Commit[:7] + " to origin/mini-task-sync"
+		}
+		fmt.Printf("imported %d tasks, %d memories; %s\n", res.Tasks, res.Memories, pushed)
 	})
 }

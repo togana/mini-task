@@ -44,6 +44,7 @@ var commands = []command{
 	{"remember", "<text>", "store a durable project fact", cmdRemember},
 	{"forget", "<key|id>", "forget a memory", cmdForget},
 	{"memories", "", "list memories", cmdMemories},
+	{"sync", "", "share tasks and memories with other machines through git", cmdSync},
 	{"where", "", "show which database and actor are in effect", cmdWhere},
 }
 
