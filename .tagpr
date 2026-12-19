@@ -1,0 +1,12 @@
+# tagpr の設定。main に push するたびに、次のリリースの PR を作り直す。
+# PR をマージするとタグを打ち、GitHub のリリースを作る。配るのは go install なので、タグが打てれば終わり。
+[tagpr]
+	vPrefix = true
+	releaseBranch = main
+	versionFile = version.go
+	# バージョンは SemVer（例 v0.1.2）。日付のバージョン（calendarVersioning）は使わない。
+	# v2026.1219.0 のようなタグは Go から「メジャーバージョン 2026」に見え、モジュールのパスに /v2026 が
+	# 要るので、go install ...@latest がそのリリースを拾わなくなる。
+	# 上げ方は、リリース PR に tagpr:minor か tagpr:major のラベルを付ける（付けなければパッチ）。
+	release = true
+	changelog = true

@@ -1,0 +1,23 @@
+# Dependabot の PR に自動マージを予約する。実際にマージされるのは、main のルールで必須にした
+# check（.github/workflows/check.yml）が通ってから。リリースは tagpr のリリース PR で別に決めるので、
+# 依存の更新は check が通れば入れてよい。
+name: dependabot-automerge
+
+on:
+  pull_request:
+    types: [opened, reopened, synchronize]
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  automerge:
+    if: github.event.pull_request.user.login == 'dependabot[bot]'
+    runs-on: ubuntu-latest
+    steps:
+      - name: 自動マージを予約する
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+        run: gh pr merge "$PR_URL" --auto --squash
