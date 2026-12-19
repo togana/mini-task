@@ -16,8 +16,6 @@ import (
 	"time"
 )
 
-const version = "0.1.0"
-
 const (
 	dirName = ".mini-task"
 	dbName  = "tasks.db"

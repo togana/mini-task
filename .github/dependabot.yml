@@ -1,0 +1,26 @@
+# 依存の更新。週に1回、PR を作る。PR は .github/workflows/check.yml が確かめ、通れば
+# .github/workflows/dependabot-automerge.yml が自動でマージする。
+#
+# mise.toml の Go は Dependabot の対象外なので、手で上げる。
+version: 2
+
+updates:
+  - package-ecosystem: gomod
+    directory: /
+    schedule:
+      interval: weekly
+    commit-message:
+      prefix: deps
+    groups:
+      go:
+        patterns: ["*"]
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    commit-message:
+      prefix: ci
+    groups:
+      actions:
+        patterns: ["*"]

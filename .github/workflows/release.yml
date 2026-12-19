@@ -1,0 +1,52 @@
+# リリースの流れ。
+#
+#   1. main に push すると、tagpr が次のリリースの PR を作る（作ってあれば更新する）。
+#   2. その PR をマージすると、tagpr がタグを打ち、GitHub のリリースを作る。
+#
+# 配るのは go install github.com/togana/mini-task@<タグ> なので、ビルドも署名もしない。
+# 一度 push したタグは消したり付け直したりしない。Go のモジュールのプロキシ（proxy.golang.org）と
+# チェックサムのデータベース（sum.golang.org）が、その版の中身を覚え続ける。
+#
+# tagpr は 自分用の GitHub App のトークンで動かす。GITHUB_TOKEN で作ったリリース PR では
+# check が承認待ちで止まるが、App のトークンなら PR の check がふつうに動く。
+#
+# 使う variables と secrets（README の「リリース」を参照）:
+#   TAGPR_APP_CLIENT_ID    tagpr 用の GitHub App の Client ID（variables）
+#   TAGPR_APP_PRIVATE_KEY  その App の秘密鍵（.pem の中身）
+name: release
+
+on:
+  push:
+    branches: [main]
+  # Dependabot の PR の自動マージは GITHUB_TOKEN で行われるので、マージしても push の workflow が動かない。
+  # 1日1回 tagpr を動かして、リリース PR に取り込む。
+  schedule:
+    - cron: "0 0 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  tagpr:
+    runs-on: ubuntu-latest
+    steps:
+      - id: app-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.TAGPR_APP_CLIENT_ID }}
+          private-key: ${{ secrets.TAGPR_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+          permission-issues: read
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          token: ${{ steps.app-token.outputs.token }}
+          persist-credentials: false
+      - uses: Songmu/tagpr@047aec4b6c0ce166f52958b5a97f5a3d927fd65b # v1.22.0
+        env:
+          GITHUB_TOKEN: ${{ steps.app-token.outputs.token }}

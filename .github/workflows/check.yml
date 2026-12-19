@@ -1,0 +1,62 @@
+# PR と main への push で、vet とテストが通るかを確かめる。
+# Dependabot の PR もこれで確かめてからマージする。cgo を使わないので Linux で動かす。
+name: check
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: check-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    env:
+      CGO_ENABLED: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: jdx/mise-action@138657d3802327733c2c415677eb495ff96a46ca # v5.6.0
+
+      # main で作ったキャッシュは PR からも使える。go.sum か Go の版が変わったら作り直す。
+      - name: Go のキャッシュの場所を調べる
+        id: go-cache
+        run: |
+          echo "build=$(go env GOCACHE)" >>"$GITHUB_OUTPUT"
+          echo "mod=$(go env GOMODCACHE)" >>"$GITHUB_OUTPUT"
+
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ steps.go-cache.outputs.build }}
+            ${{ steps.go-cache.outputs.mod }}
+          key: go-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('mise.toml', 'go.sum') }}
+          restore-keys: |
+            go-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: 書式がそろっているか確かめる
+        run: |
+          unformatted="$(gofmt -l .)"
+          if [[ -n "$unformatted" ]]; then
+            echo "::error::gofmt がかかっていないファイルがあります: $unformatted"
+            exit 1
+          fi
+
+      - name: Go の vet とビルド
+        run: |
+          go vet ./...
+          go build -trimpath -o /dev/null .
+
+      # -race は cgo が要るので、このステップだけ CGO_ENABLED=1 にする（ランナーには gcc がある）。
+      - name: Go のテスト
+        env:
+          CGO_ENABLED: "1"
+        run: go test -race ./...

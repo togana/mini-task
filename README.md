@@ -6,16 +6,20 @@
 - データは SQLite 1 ファイル。同じリポジトリの worktree はすべて同じファイルを見ます。
 - cgo なしのワンバイナリー（SQLite は pure Go の `modernc.org/sqlite`）。
 
-## ビルド
-
-```bash
-CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o mini-task .
-```
-
-リポジトリを公開していれば、`go install` でも入ります。
+## インストール
 
 ```bash
 CGO_ENABLED=0 go install github.com/togana/mini-task@latest
+```
+
+`@latest` は最新のリリース（タグ）です。版を決めるなら `@v0.1.0` のように指定します。
+`$(go env GOPATH)/bin`（ふつうは `~/go/bin`）に入るので、そこに `PATH` を通してください。
+入った版は `mini-task version` で確かめられます。
+
+手元のソースからビルドする場合:
+
+```bash
+CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o mini-task .
 ```
 
 できた `mini-task` を `PATH` の通った場所に置きます。
@@ -118,3 +122,21 @@ git の外では、カレントディレクトリから上に向かって `.mini
 ```bash
 go test -race ./...
 ```
+
+## リリース
+
+[tagpr](https://github.com/Songmu/tagpr) で出します（`.github/workflows/release.yml`）。
+
+1. main に push すると、tagpr が次のリリースの PR を作ります（あれば更新します）。
+2. その PR をマージすると、タグを打ち、GitHub のリリースを作ります。それで `go install ...@latest` から入るようになります。
+
+- バージョンは SemVer です。リリース PR に `tagpr:minor` か `tagpr:major` のラベルを付けると上げ幅が変わります（付けなければパッチ）。リリース PR の `version.go` を直接書き換えても構いません。
+- 一度 push したタグは消したり付け直したりしないでください。Go のモジュールのプロキシが、その版の中身を覚え続けます。
+- ビルド済みのバイナリーは付けません（署名もしません）。`go install` は使う人のマシンでビルドするので不要です。
+
+### 最初に一度だけ
+
+- tagpr 用の GitHub App をこのリポジトリに入れ、variables に `TAGPR_APP_CLIENT_ID`、secrets に `TAGPR_APP_PRIVATE_KEY`（.pem の中身）を登録します。
+  GITHUB_TOKEN で作ったリリース PR では check が動かないので、App のトークンを使います。
+- リポジトリの設定で「Allow auto-merge」を有効にし、main のルールで `check` を必須にします。Dependabot の PR は check が通ってから自動でマージされます。
+- 最初のリリースは `version.go` の `0.1.0` がそのまま使われ、`v0.1.0` になります。念のため、最初のリリース PR の `version.go` を見てからマージしてください。
