@@ -588,3 +588,32 @@ func TestAMemoryForgottenOnOneMachineOnlyStillConverges(t *testing.T) {
 	importInto(t, b, a)
 	requireSame(t, a, b)
 }
+
+func TestMarkdownLeavesOutTheMemoryADecisionCameFrom(t *testing.T) {
+	s, dir := storeIn(t)
+	if _, err := s.Import(nil, nil, []byte(`{"ref":"mm-zobtv5","key":"","text":"bump the minor version","updated_at":`+
+		fmt.Sprint(time.Now().Unix())+`,"deleted_at":null}`+"\n")); err != nil {
+		t.Fatal(err)
+	}
+	is := mustCreate(t, s, "task", 2)
+	mustDecide(t, s, DecisionInput{Text: "keep it", Why: "w", Task: is.ID, Evidence: "memory mm-zobtv5 said so"})
+
+	out, _ := runIn(t, dir, "report", "--markdown")
+	if strings.Contains(out, "mm-zobtv5)") || !strings.Contains(out, "- bump the minor version\n") {
+		t.Fatalf("report --markdown shows the memory id:\n%s", out)
+	}
+	if !strings.Contains(out, "(memory mm-zobtv5 said so)") {
+		t.Fatalf("report --markdown dropped evidence someone wrote:\n%s", out)
+	}
+	if out, _ := runIn(t, dir, "decisions"); !strings.Contains(out, "(memory mm-zobtv5)") {
+		t.Fatalf("decisions no longer says where a decision came from:\n%s", out)
+	}
+	for _, c := range []struct {
+		evidence string
+		want     bool
+	}{{"memory mm-zobtv5", true}, {"memory mm-zobtv5 said so", false}, {"PR #12", false}, {"memory notes", false}} {
+		if got := fromMemory(c.evidence); got != c.want {
+			t.Errorf("fromMemory(%q) = %v, want %v", c.evidence, got, c.want)
+		}
+	}
+}

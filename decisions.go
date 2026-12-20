@@ -88,12 +88,24 @@ func legacyDecisions(m memoryRecord) []decisionRecord {
 		ref = hashRef("md-", m.Ref, m.Key, m.Text, strconv.FormatInt(at, 10))
 	}
 	out := []decisionRecord{{Ref: ref, Kind: kindDecision, Text: m.Text, Key: m.Key,
-		Evidence: "memory " + m.Ref, Supersedes: []string{}, CreatedAt: at}}
+		Evidence: memoryEvidence + m.Ref, Supersedes: []string{}, CreatedAt: at}}
 	if m.DeletedAt != nil {
 		out = append(out, decisionRecord{Ref: hashRef("md-", "forget", ref), Kind: kindRetraction,
 			Evidence: "forgotten memory " + m.Ref, Supersedes: []string{ref}, CreatedAt: at})
 	}
 	return out
+}
+
+// memoryEvidence starts the evidence of a decision brought over from a
+// memory, followed by the memory's id.
+const memoryEvidence = "memory "
+
+// fromMemory says whether evidence only names the memory a decision came
+// from. Such rows are never changed, so readers outside mini-task are spared
+// the id where it is shown, not where it is stored.
+func fromMemory(evidence string) bool {
+	ref, ok := strings.CutPrefix(evidence, memoryEvidence)
+	return ok && strings.HasPrefix(ref, "mm-") && !strings.ContainsAny(ref, " \t\n")
 }
 
 func memoriesToDecisions(tx *sql.Tx) error {

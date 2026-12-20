@@ -756,7 +756,7 @@ func mdDecision(d *Decision) string {
 	if d.Why != "" {
 		s += " — " + oneLine(d.Why)
 	}
-	if d.Evidence != "" {
+	if d.Evidence != "" && !fromMemory(d.Evidence) {
 		s += " (" + oneLine(d.Evidence) + ")"
 	}
 	return s + "\n"
