@@ -1,5 +1,10 @@
 # Changelog
 
+## [v0.4.0](https://github.com/togana/mini-task/compare/v0.3.1...v0.4.0) - 2026-12-20
+
+- refactor(report): 節を表にし、決定ログまわりの重複とコメントを消す by @togana in https://github.com/togana/mini-task/pull/18
+- feat: 同期の失敗が続いたら prime で知らせる by @togana in https://github.com/togana/mini-task/pull/20
+
 ## [v0.3.1](https://github.com/togana/mini-task/compare/v0.3.0...v0.3.1) - 2026-12-20
 
 - fix: Markdown の出力で、記憶から移った決定の ID を出さない by @togana in https://github.com/togana/mini-task/pull/16
