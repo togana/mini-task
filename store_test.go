@@ -322,49 +322,6 @@ func TestListSortByTime(t *testing.T) {
 	}
 }
 
-var memoryRefPattern = regexp.MustCompile(`^mm-[a-z2-7]{6}$`)
-
-func TestMemories(t *testing.T) {
-	s, _ := newStore(t)
-	now := time.Unix(1_800_000_000, 0)
-	s.now = func() time.Time { return now }
-	free, _ := s.Remember("", "tests need docker running")
-	s.Remember("api.v2", "old")
-	keyed, _ := s.Remember("api.v2", "v2 lives under /internal/api2")
-	ms, _ := s.Memories()
-	if len(ms) != 2 || ms[1].Text != "v2 lives under /internal/api2" {
-		t.Fatalf("memories = %+v, want 2 with the key replaced", ms)
-	}
-	if !memoryRefPattern.MatchString(free.ID) || keyed.ID != keyRef("api.v2") || ms[1].ID != keyed.ID {
-		t.Fatalf("refs %s, %s; want a random one and %s", free.ID, keyed.ID, keyRef("api.v2"))
-	}
-	if !keyed.UpdatedAt.Equal(now.Add(time.Second)) {
-		t.Fatalf("updated_at = %v, want one second past the replaced version", keyed.UpdatedAt)
-	}
-	if ref, err := s.Forget("api.v2"); err != nil || ref != keyed.ID {
-		t.Fatalf("forget by key = %s, %v", ref, err)
-	}
-	if _, err := s.Forget("api.v2"); err == nil || !strings.Contains(err.Error(), "already forgotten") {
-		t.Fatalf("second forget: err = %v, want already forgotten", err)
-	}
-	if _, err := s.Forget("#" + strings.ToUpper(strings.TrimPrefix(free.ID, "mm-"))); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := s.Forget("nope"); err == nil {
-		t.Fatal("forgetting a missing memory succeeded")
-	}
-	if ms, _ := s.Memories(); len(ms) != 0 {
-		t.Fatalf("memories after forgetting = %+v, want none", ms)
-	}
-	again, err := s.Remember("api.v2", "back")
-	if err != nil || again.ID != keyed.ID {
-		t.Fatalf("remember after forget = %+v, %v; want %s revived", again, err, keyed.ID)
-	}
-	if ms, _ := s.Memories(); len(ms) != 1 || ms[0].Text != "back" {
-		t.Fatalf("memories after reviving = %+v", ms)
-	}
-}
-
 func TestDependencyChangesBumpTheDependent(t *testing.T) {
 	s, _ := newStore(t)
 	now := time.Unix(1_800_000_000, 0)
@@ -634,12 +591,20 @@ func TestMigrateFromSchema2(t *testing.T) {
 	if !refPattern.MatchString(is.ID) || len(is.BlockedBy) != 1 || is.BlockedBy[0] != "mt-1" {
 		t.Fatalf("new task = %+v, want a new-format ref blocked by mt-1", is)
 	}
-	ms, err := s.Memories()
-	if err != nil || len(ms) != 3 {
-		t.Fatalf("memories = %+v, %v; want 3", ms, err)
+	ds, err := s.Decisions(DecisionFilter{})
+	if err != nil || len(ds) != 3 {
+		t.Fatalf("decisions = %+v, %v; want the 3 memories", ds, err)
 	}
-	if ms[1].ID != "mm-irlvz5" || !memoryRefPattern.MatchString(ms[0].ID) || !memoryRefPattern.MatchString(ms[2].ID) || ms[0].ID == ms[2].ID {
-		t.Fatalf("memory refs = %s, %s, %s; want random, mm-irlvz5, random", ms[0].ID, ms[1].ID, ms[2].ID)
+	if ds[1].Key != "build" || ds[1].Text != "make all" || ds[1].Evidence != "memory mm-irlvz5" {
+		t.Fatalf("keyed memory became %+v", ds[1])
+	}
+	for _, d := range ds {
+		if !decisionRefPattern.MatchString(d.ID) || !d.Live || d.Task != "" {
+			t.Fatalf("migrated decision %+v, want a live md- decision on no task", d)
+		}
+	}
+	if ds[0].ID == ds[2].ID {
+		t.Fatalf("two memories became the same decision %s", ds[0].ID)
 	}
 	before := schemaOf(t, s)
 	s.Close()

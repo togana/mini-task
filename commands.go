@@ -6,6 +6,7 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -216,7 +217,7 @@ func cmdClose(args []string) error {
 	o := newOpts("close", "<id>")
 	var reason string
 	var force bool
-	o.fs.StringVar(&reason, "reason", "", "what was done")
+	o.fs.StringVar(&reason, "reason", "", "what was done, and why that way")
 	o.fs.BoolVar(&force, "force", false, "close even if another actor holds the task")
 	id, err := o.parseID(args)
 	if err != nil {
@@ -231,16 +232,28 @@ func cmdClose(args []string) error {
 	if err != nil {
 		return err
 	}
+	n, err := s.DecisionCount(is.ID)
+	if err != nil {
+		return err
+	}
 	out := struct {
 		*Issue
 		Unblocked []*Issue `json:"unblocked"`
-	}{is, unblocked}
+		Decisions int      `json:"decisions"`
+	}{is, unblocked, n}
 	return o.emit(out, func() {
 		fmt.Println("closed", line(is))
 		for _, u := range unblocked {
 			fmt.Println("now ready:", line(u))
 		}
+		if n == 0 {
+			fmt.Println(noDecisionsHint(is.ID))
+		}
 	})
+}
+
+func noDecisionsHint(task string) string {
+	return fmt.Sprintf(`No decisions were recorded on %s. If you chose between ways forward, record them: mini-task decide "..." --why "..." --task %s`, task, task)
 }
 
 func cmdReopen(args []string) error {
@@ -472,10 +485,107 @@ func cmdReclaim(args []string) error {
 	})
 }
 
+type decisionRefList []string
+
+func (r *decisionRefList) String() string { return "" }
+func (r *decisionRefList) Set(v string) error {
+	for _, part := range strings.Split(v, ",") {
+		ref, err := normalizeDecisionRef(part)
+		if err != nil {
+			return err
+		}
+		*r = append(*r, ref)
+	}
+	return nil
+}
+
+func decisionLine(d *Decision) string {
+	var b strings.Builder
+	b.WriteString(d.ID)
+	if d.Kind == kindRetraction {
+		b.WriteString(" retracts " + strings.Join(d.Supersedes, ", "))
+		if d.Why != "" {
+			b.WriteString(" — " + d.Why)
+		}
+		return b.String()
+	}
+	if d.Key != "" {
+		fmt.Fprintf(&b, " [%s]", d.Key)
+	}
+	b.WriteString(" " + d.Text)
+	if d.Why != "" {
+		b.WriteString(" — " + d.Why)
+	}
+	var notes []string
+	if d.Task != "" {
+		notes = append(notes, d.Task)
+	}
+	if d.Evidence != "" {
+		notes = append(notes, d.Evidence)
+	}
+	if len(d.Supersedes) > 0 {
+		notes = append(notes, "supersedes "+strings.Join(d.Supersedes, ", "))
+	}
+	if len(d.SupersededBy) > 0 {
+		notes = append(notes, "superseded by "+strings.Join(d.SupersededBy, ", "))
+	}
+	if len(notes) > 0 {
+		b.WriteString(" (" + strings.Join(notes, "; ") + ")")
+	}
+	return b.String()
+}
+
+func printDecided(d *Decision) {
+	fmt.Println("decided", decisionLine(d))
+	if len(d.Supersedes) > 0 {
+		fmt.Println("no longer in effect:", strings.Join(d.Supersedes, ", "))
+	}
+}
+
+func cmdDecide(args []string) error {
+	o := newOpts("decide", "<what was decided>")
+	var in DecisionInput
+	var task string
+	var supersedes decisionRefList
+	o.fs.StringVar(&in.Why, "why", "", "why, and what was not chosen (required)")
+	o.fs.StringVar(&task, "task", "", "the task this decision was made on")
+	o.fs.StringVar(&in.Evidence, "evidence", "", "where it can be checked, such as \"PR #12\"")
+	o.fs.StringVar(&in.Key, "key", "", "name for a standing decision; deciding the same key again supersedes it")
+	o.fs.Var(&supersedes, "supersedes", "decision this one replaces (repeatable, or comma-separated)")
+	pos, err := o.parse(args)
+	if err != nil {
+		return err
+	}
+	if len(pos) == 0 {
+		return o.fail("say what was decided")
+	}
+	if strings.TrimSpace(in.Why) == "" {
+		return o.fail("--why is required: a decision without its reason cannot be revisited")
+	}
+	if task != "" {
+		if in.Task, err = normalizeRef(task); err != nil {
+			return err
+		}
+	}
+	in.Text, in.Supersedes, in.Actor = strings.Join(pos, " "), supersedes, o.who()
+	s, err := openStore()
+	if err != nil {
+		return err
+	}
+	defer s.Close()
+	d, err := s.Decide(in)
+	if err != nil {
+		return err
+	}
+	return o.emit(d, func() { printDecided(d) })
+}
+
 func cmdRemember(args []string) error {
 	o := newOpts("remember", "<text>")
-	var key string
-	o.fs.StringVar(&key, "key", "", "name for this memory; remembering the same key again replaces it")
+	var in DecisionInput
+	o.fs.StringVar(&in.Key, "key", "", "name for this decision; remembering the same key again supersedes it")
+	o.fs.StringVar(&in.Why, "why", "", "why")
+	o.fs.StringVar(&in.Evidence, "evidence", "", "where it can be checked")
 	pos, err := o.parse(args)
 	if err != nil {
 		return err
@@ -483,67 +593,144 @@ func cmdRemember(args []string) error {
 	if len(pos) == 0 {
 		return o.fail("text is required")
 	}
+	in.Text, in.Actor = strings.Join(pos, " "), o.who()
 	s, err := openStore()
 	if err != nil {
 		return err
 	}
 	defer s.Close()
-	m, err := s.Remember(key, strings.Join(pos, " "))
+	d, err := s.Decide(in)
 	if err != nil {
 		return err
 	}
-	return o.emit(m, func() { fmt.Println("remembered", m.ID) })
+	return o.emit(d, func() { printDecided(d) })
 }
 
 func cmdForget(args []string) error {
 	o := newOpts("forget", "<key|id>")
+	var why string
+	o.fs.StringVar(&why, "why", "", "why it no longer holds")
 	pos, err := o.parse(args)
 	if err != nil {
 		return err
 	}
 	if len(pos) != 1 {
-		return o.fail("expected one memory key or id")
+		return o.fail("expected one decision key or id")
 	}
 	s, err := openStore()
 	if err != nil {
 		return err
 	}
 	defer s.Close()
-	ref, err := s.Forget(pos[0])
+	d, err := s.Forget(pos[0], o.who(), why)
 	if err != nil {
 		return err
 	}
-	return o.emit(map[string]string{"forgot": ref}, func() { fmt.Println("forgot", ref) })
+	return o.emit(d, func() { fmt.Println("retracted", strings.Join(d.Supersedes, ", "), "with", d.ID) })
 }
 
-func memoryLine(m Memory) string {
-	if m.Key != "" {
-		return fmt.Sprintf("%s [%s] %s", m.ID, m.Key, m.Text)
-	}
-	return fmt.Sprintf("%s %s", m.ID, m.Text)
-}
+func cmdDecisions(args []string) error { return listDecisions("decisions", args) }
 
-func cmdMemories(args []string) error {
-	o := newOpts("memories", "")
+func cmdMemories(args []string) error { return listDecisions("memories", args) }
+
+func listDecisions(name string, args []string) error {
+	o := newOpts(name, "")
+	var f DecisionFilter
+	var task string
+	o.fs.BoolVar(&f.All, "all", false, "also superseded decisions and retractions")
+	o.fs.StringVar(&task, "task", "", "only decisions on this task")
 	if _, err := o.parse(args); err != nil {
 		return err
 	}
+	if task != "" {
+		ref, err := normalizeRef(task)
+		if err != nil {
+			return err
+		}
+		f.Tasks = []string{ref}
+	}
 	s, err := openStore()
 	if err != nil {
 		return err
 	}
 	defer s.Close()
-	ms, err := s.Memories()
+	ds, err := s.Decisions(f)
 	if err != nil {
 		return err
 	}
-	return o.emit(ms, func() {
-		if len(ms) == 0 {
-			fmt.Println("No memories.")
+	return o.emit(ds, func() {
+		if len(ds) == 0 {
+			fmt.Println("No decisions.")
 			return
 		}
-		for _, m := range ms {
-			fmt.Println(memoryLine(m))
+		for _, d := range ds {
+			fmt.Println(decisionLine(d))
+		}
+	})
+}
+
+func parseSince(v string, now time.Time) (time.Time, error) {
+	if v == "" {
+		return time.Time{}, nil
+	}
+	if n, ok := strings.CutSuffix(v, "d"); ok {
+		if days, err := strconv.Atoi(n); err == nil && days >= 0 {
+			return now.AddDate(0, 0, -days), nil
+		}
+	}
+	if d, err := time.ParseDuration(v); err == nil && d >= 0 {
+		return now.Add(-d), nil
+	}
+	if t, err := time.ParseInLocation(time.DateOnly, v, time.Local); err == nil {
+		return t, nil
+	}
+	return time.Time{}, fmt.Errorf("--since %q: expected a span such as 7d or 12h, or a date such as 2026-12-01", v)
+}
+
+func logLine(e LogEntry) string {
+	rest := e.ID + "  " + e.Title
+	switch {
+	case e.Decision != nil:
+		rest = decisionLine(e.Decision)
+	case e.Event == "closed" && e.Reason != "":
+		rest += " — " + e.Reason
+	}
+	return fmt.Sprintf("%s  %-9s  %s", stamp(e.At), e.Event, rest)
+}
+
+func cmdLog(args []string) error {
+	o := newOpts("log", "")
+	var since, task string
+	o.fs.StringVar(&since, "since", "", "only what happened in this span (7d, 12h) or since this date (2026-12-01)")
+	o.fs.StringVar(&task, "task", "", "only this task and the decisions made on it")
+	if _, err := o.parse(args); err != nil {
+		return err
+	}
+	from, err := parseSince(since, time.Now())
+	if err != nil {
+		return o.fail("%v", err)
+	}
+	if task != "" {
+		if task, err = normalizeRef(task); err != nil {
+			return err
+		}
+	}
+	s, err := openStore()
+	if err != nil {
+		return err
+	}
+	defer s.Close()
+	entries, err := s.Log(from, task)
+	if err != nil {
+		return err
+	}
+	return o.emit(entries, func() {
+		if len(entries) == 0 {
+			fmt.Println("Nothing happened in that span.")
+			return
+		}
+		for _, e := range entries {
+			fmt.Println(logLine(e))
 		}
 	})
 }
@@ -562,17 +749,32 @@ Record the request in mini-task before you start, even when the user does not me
 2. Take your tasks in order: mini-task claim <id>
    A task waiting for another of yours can be claimed once you close that one.
    If another agent already holds one, leave it to them.
-3. When a task is done: mini-task close <id> --reason "what was done"
-4. At the end, tell the user what you closed and what is still open.
+3. Each time you choose between ways forward, record it then, not at the end:
+   mini-task decide "what you chose" --why "why, and what you did not choose" --task <id>
+4. When a task is done: mini-task close <id> --reason "what was done, and why that way"
+5. At the end, tell the user what you closed and what is still open.
 
 Only for a quick question or a change too small to track, skip this and just answer.
 
 ## When asked to work through queued tasks
 
 1. mini-task ready --claim --json       take the next unblocked task ("null" = none left: stop)
-2. Do the work for that task only.
-3. mini-task close <id> --reason "..."  this may unblock other tasks
+2. Do the work for that task only, recording each choice with mini-task decide --task <id>.
+3. mini-task close <id> --reason "..."  what was done and why; this may unblock other tasks
 4. Go back to 1.
+
+## The decision log
+
+mini-task keeps the decisions made on this project: one line each, with its reason and time.
+Lines are never rewritten or deleted; a later decision supersedes an earlier one.
+
+- A choice made on a task: mini-task decide "..." --why "..." --task <id> [--evidence "PR #12"]
+- A decision for the whole project has no --task. Give it a --key if it may change:
+  deciding with the same --key again supersedes the one in effect.
+- Changed your mind: mini-task decide "..." --why "..." --supersedes <md-id>
+  No longer holds: mini-task forget <key|md-id>
+- Below are the decisions in effect for the project and for your claimed tasks.
+  Decisions on closed tasks: mini-task log [--since 7d] [--task <id>]
 
 ## Rules
 
@@ -583,8 +785,7 @@ Only for a quick question or a change too small to track, skip this and just ans
 - Cannot finish? "mini-task release <id>" gives it back for someone else.
 - Found extra work? mini-task create "title" [-p 0-4] [-d "details"] [--needs <id>]
   and "mini-task dep add <task> <blocker>" when one must wait for another.
-- Learned a durable project fact? mini-task remember "..."
-- Look around: mini-task list, mini-task show <id>. Add --json to any command.
+- Look around: mini-task list, mini-task show <id>, mini-task decisions. Add --json to any command.
 `
 
 func cmdPrime(args []string) error {
@@ -620,7 +821,11 @@ func cmdPrime(args []string) error {
 	if err != nil {
 		return err
 	}
-	ms, err := s.Memories()
+	tasks := []string{""}
+	for _, is := range mine {
+		tasks = append(tasks, is.ID)
+	}
+	ds, err := s.Decisions(DecisionFilter{Tasks: tasks})
 	if err != nil {
 		return err
 	}
@@ -629,11 +834,11 @@ func cmdPrime(args []string) error {
 		return err
 	}
 	out := struct {
-		Actor      string   `json:"actor"`
-		InProgress []*Issue `json:"in_progress"`
-		Memories   []Memory `json:"memories"`
-		Stats      Stats    `json:"stats"`
-	}{actor, mine, ms, st}
+		Actor      string      `json:"actor"`
+		InProgress []*Issue    `json:"in_progress"`
+		Decisions  []*Decision `json:"decisions"`
+		Stats      Stats       `json:"stats"`
+	}{actor, mine, ds, st}
 	return o.emit(out, func() {
 		if errors.Is(syncErr, errLegacyRefClash) {
 			fmt.Printf("mini-task sync has stopped: %v. Run 'mini-task sync' for details.\n\n", syncErr)
@@ -642,13 +847,28 @@ func cmdPrime(args []string) error {
 		fmt.Println("\n## Your claimed tasks")
 		fmt.Println()
 		printList(mine, "None. Claim one with: mini-task ready --claim --json")
-		fmt.Println("\n## Project memories")
+		var project, onTasks []*Decision
+		for _, d := range ds {
+			if d.Task == "" {
+				project = append(project, d)
+			} else {
+				onTasks = append(onTasks, d)
+			}
+		}
+		fmt.Println("\n## Decisions in effect")
 		fmt.Println()
-		if len(ms) == 0 {
+		if len(project) == 0 {
 			fmt.Println("None yet.")
 		}
-		for _, m := range ms {
-			fmt.Println("- " + memoryLine(m))
+		for _, d := range project {
+			fmt.Println("- " + decisionLine(d))
+		}
+		if len(onTasks) > 0 {
+			fmt.Println("\nOn your claimed tasks:")
+			fmt.Println()
+			for _, d := range onTasks {
+				fmt.Println("- " + decisionLine(d))
+			}
 		}
 		fmt.Printf("\n## Status\n\n%d ready, %d blocked, %d in progress, %d closed\n", st.Ready, st.Blocked, st.InProgress, st.Closed)
 	})
@@ -708,6 +928,6 @@ func cmdSync(args []string) error {
 		if res.Pushed {
 			pushed = "pushed " + res.Commit[:7] + " to origin/mini-task-sync"
 		}
-		fmt.Printf("imported %d tasks, %d memories; %s\n", res.Tasks, res.Memories, pushed)
+		fmt.Printf("imported %d tasks, %d decisions; %s\n", res.Tasks, res.Decisions, pushed)
 	})
 }
