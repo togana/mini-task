@@ -604,8 +604,12 @@ func cmdPrime(args []string) error {
 	if err != nil {
 		// A clone of a project that uses mini-task gets the hook with the
 		// committed settings, but not the database, which is never committed.
-		if hook {
+		switch {
+		case hook && errors.Is(err, errNoDatabase):
 			fmt.Println("This project uses mini-task, but this checkout has no task database yet. Run 'mini-task init' to create one.")
+			return nil
+		case hook:
+			fmt.Printf("This project uses mini-task, but its task database cannot be opened: %v\n", err)
 			return nil
 		}
 		return err

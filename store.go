@@ -192,7 +192,7 @@ func OpenStore(path string) (*Store, error) {
 	}
 	if v > schemaVersion {
 		db.Close()
-		return nil, fmt.Errorf("%s was written by a newer mini-task (schema %d, this binary knows %d)", path, v, schemaVersion)
+		return nil, fmt.Errorf("%s was written by a newer mini-task (schema %d, this binary knows %d): update mini-task", path, v, schemaVersion)
 	}
 	if v < schemaVersion {
 		if err := s.inTx(s.migrate); err != nil {
