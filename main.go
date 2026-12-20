@@ -6,6 +6,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -19,6 +20,8 @@ const (
 )
 
 var errUsageShown = errors.New("usage")
+
+var errNoDatabase = errors.New("no task database")
 
 type command struct {
 	name, args, summary string
@@ -223,8 +226,8 @@ func openStore() (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	if _, err := os.Stat(path); err != nil {
-		return nil, fmt.Errorf("no task database at %s: run 'mini-task init' first", path)
+	if _, err := os.Stat(path); errors.Is(err, fs.ErrNotExist) {
+		return nil, fmt.Errorf("%w at %s: run 'mini-task init' first", errNoDatabase, path)
 	}
 	return OpenStore(path)
 }

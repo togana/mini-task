@@ -24,6 +24,14 @@ func git(t *testing.T, dir string, args ...string) string {
 
 func newOrigin(t *testing.T) string {
 	t.Helper()
+	isolateGit(t)
+	origin := filepath.Join(t.TempDir(), "origin.git")
+	git(t, filepath.Dir(origin), "init", "--quiet", "--bare", origin)
+	return origin
+}
+
+func isolateGit(t *testing.T) {
+	t.Helper()
 	// git rebase --exec and git hooks export GIT_DIR and the like, which would
 	// point every git call in these tests at the repository running them.
 	for _, kv := range os.Environ() {
@@ -34,9 +42,6 @@ func newOrigin(t *testing.T) string {
 	}
 	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
 	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
-	origin := filepath.Join(t.TempDir(), "origin.git")
-	git(t, filepath.Dir(origin), "init", "--quiet", "--bare", origin)
-	return origin
 }
 
 func newClone(t *testing.T, origin string) (string, *Store) {
