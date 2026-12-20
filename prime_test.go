@@ -14,13 +14,18 @@ func runPrimeHook(t *testing.T, dbDir string) (string, int) {
 	isolateGit(t)
 	t.Chdir(t.TempDir())
 	t.Setenv("MINI_TASK_DIR", dbDir)
+	return runCaptured(t, "prime", "--hook")
+}
+
+func runCaptured(t *testing.T, args ...string) (string, int) {
+	t.Helper()
 	r, w, err := os.Pipe()
 	if err != nil {
 		t.Fatal(err)
 	}
 	stdout := os.Stdout
 	os.Stdout = w
-	code := run([]string{"prime", "--hook"})
+	code := run(args)
 	os.Stdout = stdout
 	w.Close()
 	out, _ := io.ReadAll(r)

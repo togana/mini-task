@@ -2,11 +2,13 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -202,6 +204,9 @@ func TestQuietSyncWaitsForTheBranch(t *testing.T) {
 	if refs := git(t, dir, "for-each-ref"); refs != "" {
 		t.Fatalf("quiet sync created refs:\n%s", refs)
 	}
+	if st, err := s.SyncState(); st != nil || err != nil {
+		t.Fatalf("quiet sync before the branch recorded %+v, %v", st, err)
+	}
 	if refs := git(t, origin, "for-each-ref"); refs != "" {
 		t.Fatalf("quiet sync pushed:\n%s", refs)
 	}
@@ -366,4 +371,171 @@ func TestSyncMovesTheMemoriesOfAnOldBranchIntoDecisions(t *testing.T) {
 	}
 	syncOK(t, x, xdir)
 	requireSame(t, x, y)
+}
+
+func TestPrimeSaysWhenSyncKeepsFailing(t *testing.T) {
+	origin := newOrigin(t)
+	dir := filepath.Join(t.TempDir(), "clone")
+	git(t, filepath.Dir(dir), "clone", "--quiet", origin, dir)
+	dbDir := t.TempDir()
+	t.Setenv("MINI_TASK_DIR", dbDir)
+	s, err := OpenStore(filepath.Join(dbDir, dbName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	mustCreate(t, s, "a task", 2)
+	state := func() *SyncState {
+		t.Helper()
+		st, err := s.SyncState()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return st
+	}
+	prime := func(args ...string) string {
+		t.Helper()
+		t.Chdir(t.TempDir())
+		out, code := runCaptured(t, append([]string{"prime"}, args...)...)
+		if code != 0 {
+			t.Fatalf("prime exited %d:\n%s", code, out)
+		}
+		return out
+	}
+	gone := filepath.Join(t.TempDir(), "gone.git")
+
+	git(t, dir, "remote", "set-url", "origin", gone)
+	t.Chdir(dir)
+	if _, code := runCaptured(t, "sync"); code == 0 {
+		t.Fatal("sync to a missing origin succeeded")
+	}
+	if st := state(); st != nil {
+		t.Fatalf("a failed sync before the branch existed was recorded: %+v", st)
+	}
+
+	git(t, dir, "remote", "set-url", "origin", origin)
+	t.Chdir(dir)
+	if out, code := runCaptured(t, "sync"); code != 0 {
+		t.Fatalf("sync exited %d:\n%s", code, out)
+	}
+	if st := state(); st == nil || st.SucceededAt == nil || st.Failures != 0 {
+		t.Fatalf("after the first sync: %+v, want a success", st)
+	}
+
+	git(t, dir, "remote", "set-url", "origin", gone)
+	quietSync(dir)
+	quietSync(dir)
+	if out := prime(); strings.Contains(out, "failing") {
+		t.Fatalf("prime spoke up after 2 failures:\n%s", out)
+	}
+	quietSync(dir)
+	st := state()
+	if st.Failures != 3 || st.FailingSince == nil || !strings.Contains(st.LastError, "git fetch") || strings.Contains(st.LastError, "\n") {
+		t.Fatalf("after 3 failures: %+v", st)
+	}
+	out := prime()
+	line, rest, _ := strings.Cut(out, "\n")
+	for _, want := range []string{"failing since " + st.FailingSince.Local().Format("2006-01-02 15:04"), "3 times", st.LastError, "Run 'mini-task sync'"} {
+		if !strings.Contains(line, want) {
+			t.Errorf("prime's first line %q lacks %q", line, want)
+		}
+	}
+	if !strings.HasPrefix(strings.TrimLeft(rest, "\n"), "# mini-task") {
+		t.Errorf("the sync line is not right before the workflow:\n%s", out)
+	}
+	var js struct {
+		Sync *struct {
+			Failures  int    `json:"failures"`
+			LastError string `json:"last_error"`
+			Alert     string `json:"alert"`
+		} `json:"sync"`
+	}
+	if err := json.Unmarshal([]byte(prime("--json")), &js); err != nil || js.Sync == nil || js.Sync.Failures != 3 || js.Sync.Alert != line {
+		t.Fatalf("prime --json sync = %+v, %v", js.Sync, err)
+	}
+	if blob := git(t, origin, "show", syncBranch+":tasks.jsonl") + git(t, origin, "show", syncBranch+":decisions.jsonl"); strings.Contains(blob, "gone.git") {
+		t.Fatalf("the failure reached the sync branch:\n%s", blob)
+	}
+
+	git(t, dir, "remote", "set-url", "origin", origin)
+	if err := quietSync(dir); err != nil {
+		t.Fatal(err)
+	}
+	if st := state(); st.Failures != 0 || st.FailingSince != nil || st.LastError != "" {
+		t.Fatalf("after a success: %+v, want the failures cleared", st)
+	}
+	if out := prime(); strings.Contains(out, "failing") {
+		t.Fatalf("prime still speaks up after a success:\n%s", out)
+	}
+	if !strings.Contains(prime("--json"), `"sync": {`) {
+		t.Fatal("prime --json has no sync state")
+	}
+}
+
+func TestSyncAlertAfterADay(t *testing.T) {
+	now := time.Now()
+	ago := func(d time.Duration) *time.Time { at := now.Add(-d); return &at }
+	for _, c := range []struct {
+		name string
+		st   *SyncState
+		want bool
+	}{
+		{"never synced", nil, false},
+		{"fine", &SyncState{SucceededAt: ago(48 * time.Hour)}, false},
+		{"one failure within a day", &SyncState{SucceededAt: ago(23 * time.Hour), Failures: 1, FailingSince: ago(time.Hour)}, false},
+		{"one failure a day after the last success", &SyncState{SucceededAt: ago(alertAfter), Failures: 1, FailingSince: ago(time.Hour)}, true},
+		{"two failures, never succeeded", &SyncState{Failures: 2, FailingSince: ago(72 * time.Hour)}, false},
+		{"three failures", &SyncState{SucceededAt: ago(time.Minute), Failures: 3, FailingSince: ago(time.Minute)}, true},
+	} {
+		if got := syncAlert(c.st, now); (got != "") != c.want {
+			t.Errorf("%s: alert = %q, want one: %v", c.name, got, c.want)
+		}
+	}
+}
+
+func TestRecordSyncCountsFailuresFromParallelSyncs(t *testing.T) {
+	x, path := newStore(t)
+	mustCreate(t, x, "a task", 2)
+	mustDecide(t, x, DecisionInput{Text: "a decision"})
+	before := export(t, x)
+	y, err := OpenStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer y.Close()
+	start := clockAt(x, time.Unix(1_800_000_000, 0))
+	clockAt(y, start.Add(time.Hour))
+
+	const each = 20
+	var wg sync.WaitGroup
+	for _, s := range []*Store{x, y} {
+		wg.Go(func() {
+			for range each {
+				if err := s.RecordSync(errors.New("offline\nsecond line")); err != nil {
+					t.Error(err)
+				}
+			}
+		})
+	}
+	wg.Wait()
+	st, err := x.SyncState()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Failures != 2*each || st.LastError != "offline second line" || st.SucceededAt != nil {
+		t.Fatalf("after %d failures from two stores: %+v", 2*each, st)
+	}
+	if !st.FailingSince.Equal(*start) && !st.FailingSince.Equal(start.Add(time.Hour)) {
+		t.Fatalf("failing since %v, want the first failure's time", st.FailingSince)
+	}
+	if got := export(t, x); got != before {
+		t.Fatalf("the sync state reached the export:\n%s", got)
+	}
+
+	if err := y.RecordSync(nil); err != nil {
+		t.Fatal(err)
+	}
+	if st, _ := x.SyncState(); st.Failures != 0 || st.FailingSince != nil || st.LastError != "" || !st.SucceededAt.Equal(start.Add(time.Hour)) {
+		t.Fatalf("after a success: %+v", st)
+	}
 }

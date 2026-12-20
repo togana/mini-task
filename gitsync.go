@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"os"
@@ -17,6 +18,12 @@ const (
 	syncRounds   = 3
 	gitTimeout   = 15 * time.Second
 	quietBudget  = 20 * time.Second
+
+	// prime speaks up once syncing has failed this many times in a row, or
+	// keeps failing this long after it last worked.
+	alertFailures = 3
+	alertAfter    = 24 * time.Hour
+	maxErrorLen   = 200
 )
 
 type gitError struct {
@@ -228,5 +235,82 @@ func quietSync(dir string) error {
 	}
 	defer s.Close()
 	_, err = syncRepo(ctx, s, dir)
+	s.RecordSync(err)
 	return err
+}
+
+// syncStarted says whether this clone has the sync branch, the sign that
+// syncing was set up; until then attempts are not recorded.
+func syncStarted(dir string) bool {
+	ctx, cancel := context.WithTimeout(context.Background(), gitTimeout)
+	defer cancel()
+	_, err := (&gitRepo{dir: dir}).run(ctx, nil, "rev-parse", "--verify", "--quiet", syncTracking)
+	return err == nil
+}
+
+type SyncState struct {
+	AttemptedAt  time.Time  `json:"attempted_at"`
+	SucceededAt  *time.Time `json:"succeeded_at"`
+	Failures     int        `json:"failures"`
+	FailingSince *time.Time `json:"failing_since"`
+	LastError    string     `json:"last_error,omitempty"`
+}
+
+// RecordSync is one statement, so syncs running side by side (the hooks of
+// one event run in parallel) each count their failure.
+func (s *Store) RecordSync(syncErr error) error {
+	now := s.now().Unix()
+	if syncErr == nil {
+		_, err := s.db.Exec(`INSERT INTO sync_state (id, attempted_at, succeeded_at) VALUES (1, ?, ?)
+			ON CONFLICT (id) DO UPDATE SET attempted_at = excluded.attempted_at, succeeded_at = excluded.succeeded_at,
+				failures = 0, failing_since = NULL, last_error = ''`, now, now)
+		return err
+	}
+	_, err := s.db.Exec(`INSERT INTO sync_state (id, attempted_at, failures, failing_since, last_error) VALUES (1, ?, 1, ?, ?)
+		ON CONFLICT (id) DO UPDATE SET attempted_at = excluded.attempted_at, failures = sync_state.failures + 1,
+			failing_since = COALESCE(sync_state.failing_since, excluded.failing_since), last_error = excluded.last_error`,
+		now, now, errorLine(syncErr))
+	return err
+}
+
+func errorLine(err error) string {
+	msg := oneLine(err.Error())
+	if r := []rune(msg); len(r) > maxErrorLen {
+		msg = string(r[:maxErrorLen]) + "…"
+	}
+	return msg
+}
+
+// SyncState is nil until a sync has been recorded on this machine.
+func (s *Store) SyncState() (*SyncState, error) {
+	var st SyncState
+	var attempted int64
+	var succeeded, since sql.NullInt64
+	err := s.db.QueryRow("SELECT attempted_at, succeeded_at, failures, failing_since, last_error FROM sync_state WHERE id = 1").
+		Scan(&attempted, &succeeded, &st.Failures, &since, &st.LastError)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	st.AttemptedAt, st.SucceededAt, st.FailingSince = unix(attempted), optUnix(succeeded), optUnix(since)
+	return &st, nil
+}
+
+// syncAlert is the line prime prints while syncing keeps failing, or "".
+func syncAlert(st *SyncState, now time.Time) string {
+	if st == nil || st.Failures == 0 || st.FailingSince == nil {
+		return ""
+	}
+	stale := st.SucceededAt != nil && now.Sub(*st.SucceededAt) >= alertAfter
+	if st.Failures < alertFailures && !stale {
+		return ""
+	}
+	times := "once"
+	if st.Failures > 1 {
+		times = fmt.Sprintf("%d times in a row", st.Failures)
+	}
+	return fmt.Sprintf("mini-task sync has been failing since %s (%s), last with: %s. Other machines are not getting this one's tasks and decisions. Run 'mini-task sync' for details.",
+		st.FailingSince.Local().Format("2006-01-02 15:04"), times, st.LastError)
 }
