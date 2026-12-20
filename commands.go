@@ -56,7 +56,6 @@ func noteReclaimed(rs []Reclaimed) {
 	}
 }
 
-// refList is a repeatable, comma-separated flag of task or decision ids.
 type refList struct {
 	normalize func(string) (string, error)
 	refs      []string
@@ -737,10 +736,8 @@ func cmdLog(args []string) error {
 	})
 }
 
-// oneLine keeps text a single Markdown list item.
 func oneLine(s string) string { return strings.Join(strings.Fields(s), " ") }
 
-// mdDecision leaves out ids and keys, which mean nothing to a reader outside mini-task.
 func mdDecision(d *Decision) string {
 	s := oneLine(d.Text)
 	if d.Why != "" {
@@ -752,8 +749,6 @@ func mdDecision(d *Decision) string {
 	return s
 }
 
-// taskMarkdown writes, for a pull request description, how each task was
-// closed and the decisions on it that are in effect.
 func taskMarkdown(s *Store, refs []string) (string, error) {
 	var b strings.Builder
 	for i, ref := range refs {

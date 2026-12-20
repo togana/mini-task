@@ -80,7 +80,6 @@ func each[T any](xs []T, f func(T) string) []string {
 	return out
 }
 
-// writeSections leaves out a section with nothing in it.
 func writeSections(b *strings.Builder, heading, bullet string, sections []reportSection) {
 	for _, sec := range sections {
 		if len(sec.items) == 0 {
@@ -110,7 +109,6 @@ func (r *Report) text() string {
 	return b.String()
 }
 
-// markdown leaves out ids, which mean nothing to whoever reads the report.
 func (r *Report) markdown() string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "## %s\n\nSince %s.\n", r.Repo, stamp(r.Since))

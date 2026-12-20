@@ -439,12 +439,7 @@ func readDecisionRecords(q dbtx) ([]versioned[decisionRecord], error) {
 	return out, nil
 }
 
-// decisionForks finds what two machines left in effect side by side: one
-// decision superseded on each, or the same key decided on each. Only forks
-// that involve a decision in touched are reported, so a fork is reported by
-// the sync that brings it, not by every later one. Which side to keep is left
-// to the user.
-func decisionForks(q dbtx, touched map[string]bool) ([]string, error) {
+func decisionForks(q dbtx, added map[string]bool) ([]string, error) {
 	live, err := queryDecisions(q, liveDecision)
 	if err != nil {
 		return nil, err
@@ -477,7 +472,7 @@ func decisionForks(q dbtx, touched map[string]bool) ([]string, error) {
 		return out
 	}
 	involves := func(refs []string) bool {
-		return slices.ContainsFunc(refs, func(r string) bool { return touched[r] })
+		return slices.ContainsFunc(refs, func(r string) bool { return added[r] })
 	}
 	var warnings []string
 	reported := map[string]bool{}
