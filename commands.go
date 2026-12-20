@@ -883,15 +883,30 @@ func cmdPrime(args []string) error {
 	if err != nil {
 		return err
 	}
+	// Only a notice: a state that cannot be read is no reason to fail the hook.
+	sync, _ := s.SyncState()
+	alert := syncAlert(sync, s.now())
+	var syncOut any
+	if sync != nil {
+		syncOut = struct {
+			*SyncState
+			Alert string `json:"alert,omitempty"`
+		}{sync, alert}
+	}
 	out := struct {
 		Actor      string      `json:"actor"`
 		InProgress []*Issue    `json:"in_progress"`
 		Decisions  []*Decision `json:"decisions"`
 		Stats      Stats       `json:"stats"`
-	}{actor, mine, ds, st}
+		Sync       any         `json:"sync"`
+	}{actor, mine, ds, st, syncOut}
 	return o.emit(out, func() {
-		if errors.Is(syncErr, errLegacyRefClash) {
+		switch {
+		case errors.Is(syncErr, errLegacyRefClash):
 			fmt.Printf("mini-task sync has stopped: %v. Run 'mini-task sync' for details.\n\n", syncErr)
+		case alert != "":
+			fmt.Println(alert)
+			fmt.Println()
 		}
 		fmt.Printf(workflow, actor)
 		fmt.Println("\n## Your claimed tasks")
@@ -967,6 +982,9 @@ func cmdSync(args []string) error {
 	}
 	defer s.Close()
 	res, err := syncRepo(context.Background(), s, dir)
+	if syncStarted(dir) {
+		s.RecordSync(err)
+	}
 	if err != nil {
 		return err
 	}

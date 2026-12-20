@@ -95,6 +95,17 @@ BEGIN SELECT RAISE(ABORT, 'decisions are never changed: add one that supersedes 
 CREATE TRIGGER decisions_never_go BEFORE DELETE ON decisions
 BEGIN SELECT RAISE(ABORT, 'decisions are never deleted: add one that supersedes it'); END;
 `, memoriesToDecisions},
+	{6, `
+-- How syncing went on this machine. Export never reads it, so it stays off the sync branch.
+CREATE TABLE sync_state (
+	id            INTEGER PRIMARY KEY CHECK (id = 1),
+	attempted_at  INTEGER NOT NULL,
+	succeeded_at  INTEGER,
+	failures      INTEGER NOT NULL DEFAULT 0,
+	failing_since INTEGER,
+	last_error    TEXT NOT NULL DEFAULT ''
+);
+`, nil},
 }
 
 var schemaVersion = migrations[len(migrations)-1].version
