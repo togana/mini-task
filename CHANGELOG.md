@@ -1,5 +1,10 @@
 # Changelog
 
+## [v0.2.1](https://github.com/togana/mini-task/compare/v0.2.0...v0.2.1) - 2026-12-20
+
+- chore(claude): ターンの終わりに mini-task sync を回す by @togana in https://github.com/togana/mini-task/pull/11
+- fix(prime): DB が無い時だけ init を勧め、ほかは開けない理由を出す by @togana in https://github.com/togana/mini-task/pull/13
+
 ## [v0.2.0](https://github.com/togana/mini-task/compare/v0.1.1...v0.2.0) - 2026-12-19
 
 - chore: mini-task 自身でも mini-task でタスクを管理する by @togana in https://github.com/togana/mini-task/pull/7
