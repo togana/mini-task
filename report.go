@@ -67,42 +67,46 @@ func (r *Report) title(ref string) string {
 	return ref
 }
 
+type reportSection struct {
+	name  string
+	items []string
+}
+
+func each[T any](xs []T, f func(T) string) []string {
+	out := make([]string, len(xs))
+	for i, x := range xs {
+		out[i] = f(x)
+	}
+	return out
+}
+
+// writeSections leaves out a section with nothing in it.
+func writeSections(b *strings.Builder, heading, bullet string, sections []reportSection) {
+	for _, sec := range sections {
+		if len(sec.items) == 0 {
+			continue
+		}
+		fmt.Fprintf(b, heading, sec.name)
+		for _, it := range sec.items {
+			b.WriteString(bullet + it + "\n")
+		}
+	}
+}
+
 func (r *Report) text() string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "%s: since %s\n", r.Repo, stamp(r.Since))
-	section := func(name string, lines []string) {
-		if len(lines) == 0 {
-			return
-		}
-		fmt.Fprintf(&b, "\n%s\n", name)
-		for _, l := range lines {
-			b.WriteString("  " + l + "\n")
-		}
-	}
-	var lines []string
-	for _, is := range r.Done {
-		l := is.ID + "  " + is.Title
-		if is.CloseReason != "" {
-			l += " — " + oneLine(is.CloseReason)
-		}
-		lines = append(lines, l)
-	}
-	section("Done", lines)
-	lines = nil
-	for _, d := range r.Decided {
-		lines = append(lines, decisionLine(d))
-	}
-	section("Decided", lines)
-	lines = nil
-	for _, is := range r.InProgress {
-		lines = append(lines, line(is))
-	}
-	section("In progress", lines)
-	lines = nil
-	for _, is := range r.Blocked {
-		lines = append(lines, line(is))
-	}
-	section("Blocked", lines)
+	writeSections(&b, "\n%s\n", "  ", []reportSection{
+		{"Done", each(r.Done, func(is *Issue) string {
+			if is.CloseReason == "" {
+				return is.ID + "  " + is.Title
+			}
+			return is.ID + "  " + is.Title + " — " + oneLine(is.CloseReason)
+		})},
+		{"Decided", each(r.Decided, decisionLine)},
+		{"In progress", each(r.InProgress, line)},
+		{"Blocked", each(r.Blocked, line)},
+	})
 	return b.String()
 }
 
@@ -110,55 +114,33 @@ func (r *Report) text() string {
 func (r *Report) markdown() string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "## %s\n\nSince %s.\n", r.Repo, stamp(r.Since))
-	section := func(name string, items []string) {
-		if len(items) == 0 {
-			return
-		}
-		fmt.Fprintf(&b, "\n### %s\n\n", name)
-		for _, it := range items {
-			b.WriteString("- " + it + "\n")
-		}
-	}
-	var items []string
-	for _, is := range r.Done {
-		it := oneLine(is.Title)
-		if is.CloseReason != "" {
-			it += ": " + oneLine(is.CloseReason)
-		}
-		items = append(items, it)
-	}
-	section("Done", items)
-	items = nil
-	for _, d := range r.Decided {
-		it := mdDecision(d)
-		if d.Task != "" {
-			it += " — on: " + oneLine(r.title(d.Task))
-		}
-		items = append(items, it)
-	}
-	section("Decided", items)
-	items = nil
-	for _, is := range r.InProgress {
-		it := oneLine(is.Title)
-		if is.Assignee != "" {
-			it += " (" + is.Assignee
-			if is.StartedAt != nil {
-				it += ", for " + span(time.Since(*is.StartedAt))
+	writeSections(&b, "\n### %s\n\n", "- ", []reportSection{
+		{"Done", each(r.Done, func(is *Issue) string {
+			if is.CloseReason == "" {
+				return oneLine(is.Title)
 			}
-			it += ")"
-		}
-		items = append(items, it)
-	}
-	section("In progress", items)
-	items = nil
-	for _, is := range r.Blocked {
-		var waits []string
-		for _, ref := range is.BlockedBy {
-			waits = append(waits, oneLine(r.title(ref)))
-		}
-		items = append(items, oneLine(is.Title)+" — waits for: "+strings.Join(waits, ", "))
-	}
-	section("Blocked", items)
+			return oneLine(is.Title) + ": " + oneLine(is.CloseReason)
+		})},
+		{"Decided", each(r.Decided, func(d *Decision) string {
+			if d.Task == "" {
+				return mdDecision(d)
+			}
+			return mdDecision(d) + " — on: " + oneLine(r.title(d.Task))
+		})},
+		{"In progress", each(r.InProgress, func(is *Issue) string {
+			switch {
+			case is.Assignee == "":
+				return oneLine(is.Title)
+			case is.StartedAt == nil:
+				return fmt.Sprintf("%s (%s)", oneLine(is.Title), is.Assignee)
+			}
+			return fmt.Sprintf("%s (%s, for %s)", oneLine(is.Title), is.Assignee, span(time.Since(*is.StartedAt)))
+		})},
+		{"Blocked", each(r.Blocked, func(is *Issue) string {
+			waits := each(is.BlockedBy, func(ref string) string { return oneLine(r.title(ref)) })
+			return oneLine(is.Title) + " — waits for: " + strings.Join(waits, ", ")
+		})},
+	})
 	return b.String()
 }
 
