@@ -7,6 +7,7 @@ import (
 	"encoding/base32"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strconv"
 	"strings"
@@ -431,22 +432,14 @@ func readDecisionRecords(q dbtx) ([]versioned[decisionRecord], error) {
 	out := make([]versioned[decisionRecord], 0, len(ds))
 	for _, d := range ds {
 		r := decisionRecord{Ref: d.ID, Kind: d.Kind, Text: d.Text, Why: d.Why, Task: d.Task, Evidence: d.Evidence,
-			Key: d.Key, Supersedes: slices.Sorted(slices.Values(d.Supersedes)), Actor: d.Actor, CreatedAt: d.CreatedAt.Unix()}
-		if r.Supersedes == nil {
-			r.Supersedes = []string{}
-		}
+			Key: d.Key, Supersedes: append([]string{}, d.Supersedes...), Actor: d.Actor, CreatedAt: d.CreatedAt.Unix()}
 		out = append(out, versioned[decisionRecord]{r, canonical(r), r.CreatedAt})
 	}
 	slices.SortFunc(out, func(a, b versioned[decisionRecord]) int { return cmp.Compare(a.rec.Ref, b.rec.Ref) })
 	return out, nil
 }
 
-// decisionForks finds what two machines left in effect side by side: one
-// decision superseded on each, or the same key decided on each. Only forks
-// that involve a decision in touched are reported, so a fork is reported by
-// the sync that brings it, not by every later one. Which side to keep is left
-// to the user.
-func decisionForks(q dbtx, touched map[string]bool) ([]string, error) {
+func decisionForks(q dbtx, added map[string]bool) ([]string, error) {
 	live, err := queryDecisions(q, liveDecision)
 	if err != nil {
 		return nil, err
@@ -479,16 +472,11 @@ func decisionForks(q dbtx, touched map[string]bool) ([]string, error) {
 		return out
 	}
 	involves := func(refs []string) bool {
-		return slices.ContainsFunc(refs, func(r string) bool { return touched[r] })
+		return slices.ContainsFunc(refs, func(r string) bool { return added[r] })
 	}
 	var warnings []string
 	reported := map[string]bool{}
-	targets := make([]string, 0, len(back))
-	for t := range back {
-		targets = append(targets, t)
-	}
-	slices.Sort(targets)
-	for _, t := range targets {
+	for _, t := range slices.Sorted(maps.Keys(back)) {
 		if len(back[t]) < 2 {
 			continue
 		}
@@ -511,12 +499,7 @@ func decisionForks(q dbtx, touched map[string]bool) ([]string, error) {
 			byKey[d.Key] = append(byKey[d.Key], d.ID)
 		}
 	}
-	keys := make([]string, 0, len(byKey))
-	for k := range byKey {
-		keys = append(keys, k)
-	}
-	slices.Sort(keys)
-	for _, k := range keys {
+	for _, k := range slices.Sorted(maps.Keys(byKey)) {
 		hs := slices.Sorted(slices.Values(byKey[k]))
 		if len(hs) < 2 || reported[strings.Join(hs, " ")] || !involves(hs) {
 			continue
