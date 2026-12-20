@@ -254,7 +254,7 @@ func TestLogIsOneTimeline(t *testing.T) {
 	s.Claim(is.ID, "w1", ttl)
 	s.CloseIssue(is.ID, "w1", "did it because of a", false)
 
-	entries, err := s.Log(time.Time{}, "")
+	entries, err := s.Log(time.Time{}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -472,5 +472,103 @@ func TestThisRepositoryHasTheCurrentAgentsSection(t *testing.T) {
 	}
 	if !strings.Contains(string(data), agentsSection) {
 		t.Fatalf("AGENTS.md does not hold the section init writes now:\n%s", agentsSection)
+	}
+}
+
+func TestLogMarkdownIsForAPullRequest(t *testing.T) {
+	s, dir := storeIn(t)
+	a := mustCreate(t, s, "pick a database", 2)
+	b := mustCreate(t, s, "write the docs", 2)
+	old := mustDecide(t, s, DecisionInput{Text: "use sqlite", Why: "one file", Task: a.ID})
+	mustDecide(t, s, DecisionInput{Text: "use postgres", Why: "sqlite locks\nunder load", Task: a.ID,
+		Evidence: "PR #12", Key: "db", Supersedes: []string{old.ID}})
+	gone := mustDecide(t, s, DecisionInput{Text: "use duckdb", Why: "w", Task: a.ID})
+	s.Forget(gone.ID, "w1", "")
+	mustDecide(t, s, DecisionInput{Text: "project wide", Why: "w"})
+	s.Claim(a.ID, "w1", ttl)
+	s.CloseIssue(a.ID, "w1", "moved to postgres", false)
+
+	out, code := runIn(t, dir, "log", "--task", a.ID, "--task", b.ID, "--markdown")
+	want := "### pick a database\n\n**What was done:** moved to postgres\n\n**Decisions:**\n\n" +
+		"- use postgres — sqlite locks under load (PR #12)\n\n" +
+		"### write the docs\n\n**Status:** open, not closed yet\n"
+	if code != 0 || out != want {
+		t.Fatalf("log --markdown (exit %d):\n%s\nwant\n%s", code, out, want)
+	}
+	if out2, _ := runIn(t, dir, "log", "--task", a.ID+","+b.ID, "--markdown"); out2 != out {
+		t.Fatalf("comma-separated --task printed\n%s", out2)
+	}
+	for _, args := range [][]string{{"log", "--markdown"}, {"log", "--markdown", "--task", a.ID, "--since", "1d"}} {
+		if _, code := runIn(t, dir, args...); code != 2 {
+			t.Fatalf("%v exited %d, want a usage error", args, code)
+		}
+	}
+	if _, code := runIn(t, dir, "log", "--task", "mt-nope00", "--markdown"); code != 1 {
+		t.Fatalf("a missing task exited %d, want 1", code)
+	}
+}
+
+func TestReport(t *testing.T) {
+	s, dir := storeIn(t)
+	now := clockAt(s, time.Now().Add(-3*24*time.Hour).Truncate(time.Second))
+	oldDone := mustCreate(t, s, "done long ago", 2)
+	s.CloseIssue(oldDone.ID, "w1", "old work", false)
+	mustDecide(t, s, DecisionInput{Text: "old decision", Why: "w"})
+	*now = time.Now().Add(-time.Hour).Truncate(time.Second)
+	done := mustCreate(t, s, "ship the log", 2)
+	s.Claim(done.ID, "w1", ttl)
+	mustDecide(t, s, DecisionInput{Text: "plain text", Why: "no LLM", Task: done.ID})
+	superseded := mustDecide(t, s, DecisionInput{Text: "short ids", Why: "w"})
+	mustDecide(t, s, DecisionInput{Text: "random ids", Why: "machines", Supersedes: []string{superseded.ID}})
+	s.CloseIssue(done.ID, "w1", "added the command", false)
+	busy := mustCreate(t, s, "write the report", 2)
+	s.Claim(busy.ID, "w2", ttl)
+	mustCreate(t, s, "publish", 2, busy.ID)
+	mustCreate(t, s, "ready, not reported", 2)
+
+	out, code := runIn(t, dir, "report", "--markdown")
+	lines := strings.Split(out, "\n")
+	if code != 0 || !strings.HasPrefix(lines[0], "## ") {
+		t.Fatalf("report --markdown (exit %d):\n%s", code, out)
+	}
+	for _, want := range []string{
+		"### Done\n\n- ship the log: added the command\n",
+		"### Decided\n\n- plain text — no LLM — on: ship the log\n- random ids — machines\n",
+		"### In progress\n\n- write the report (w2, for ",
+		"### Blocked\n\n- publish — waits for: write the report\n",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("report --markdown has no\n%s\nin\n%s", want, out)
+		}
+	}
+	for _, not := range []string{"done long ago", "old decision", "short ids", "ready, not reported", "mt-", "md-"} {
+		if strings.Contains(out, not) {
+			t.Errorf("report --markdown mentions %q:\n%s", not, out)
+		}
+	}
+	if out, _ := runIn(t, dir, "report", "--since", "7d"); !strings.Contains(out, "done long ago") || !strings.Contains(out, "old decision") ||
+		!strings.Contains(out, done.ID) {
+		t.Fatalf("report --since 7d:\n%s", out)
+	}
+
+	_, empty := storeIn(t)
+	if out, code := runIn(t, empty, "report"); code != 0 || out != "" {
+		t.Fatalf("report with nothing to say (exit %d) printed %q, want nothing", code, out)
+	}
+	if out, code := runIn(t, filepath.Join(t.TempDir(), "none"), "report", "--markdown"); code != 0 || out != "" {
+		t.Fatalf("report without a database (exit %d) printed %q, want nothing", code, out)
+	}
+}
+
+func TestReportIsHeadedByTheRepositoryNotTheWorktree(t *testing.T) {
+	origin := newOrigin(t)
+	dir := filepath.Join(t.TempDir(), "myrepo")
+	git(t, filepath.Dir(dir), "clone", "--quiet", origin, dir)
+	git(t, dir, "-c", "user.name=t", "-c", "user.email=t@localhost", "commit", "--quiet", "--allow-empty", "-m", "init")
+	wt := filepath.Join(t.TempDir(), "some-worktree")
+	git(t, dir, "worktree", "add", "--quiet", wt)
+	t.Chdir(wt)
+	if got := repoName(); got != "myrepo" {
+		t.Fatalf("repoName in a worktree = %q, want myrepo", got)
 	}
 }

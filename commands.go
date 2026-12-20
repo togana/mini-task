@@ -700,27 +700,39 @@ func logLine(e LogEntry) string {
 
 func cmdLog(args []string) error {
 	o := newOpts("log", "")
-	var since, task string
+	var since string
+	var tasks refList
+	var markdown bool
 	o.fs.StringVar(&since, "since", "", "only what happened in this span (7d, 12h) or since this date (2026-12-01)")
-	o.fs.StringVar(&task, "task", "", "only this task and the decisions made on it")
+	o.fs.Var(&tasks, "task", "only this task and the decisions made on it (repeatable, or comma-separated)")
+	o.fs.BoolVar(&markdown, "markdown", false, "for a pull request: each --task with how it was closed and the decisions in effect")
 	if _, err := o.parse(args); err != nil {
 		return err
+	}
+	if markdown && len(tasks) == 0 {
+		return o.fail("--markdown needs at least one --task")
+	}
+	if markdown && since != "" {
+		return o.fail("--markdown shows whole tasks; leave out --since")
 	}
 	from, err := parseSince(since, time.Now())
 	if err != nil {
 		return o.fail("%v", err)
-	}
-	if task != "" {
-		if task, err = normalizeRef(task); err != nil {
-			return err
-		}
 	}
 	s, err := openStore()
 	if err != nil {
 		return err
 	}
 	defer s.Close()
-	entries, err := s.Log(from, task)
+	if markdown {
+		md, err := taskMarkdown(s, tasks)
+		if err != nil {
+			return err
+		}
+		fmt.Print(md)
+		return nil
+	}
+	entries, err := s.Log(from, tasks)
 	if err != nil {
 		return err
 	}
@@ -733,6 +745,56 @@ func cmdLog(args []string) error {
 			fmt.Println(logLine(e))
 		}
 	})
+}
+
+// oneLine keeps text a single Markdown list item.
+func oneLine(s string) string { return strings.Join(strings.Fields(s), " ") }
+
+// mdDecision leaves out ids and keys, which mean nothing to a reader outside mini-task.
+func mdDecision(d *Decision) string {
+	s := "- " + oneLine(d.Text)
+	if d.Why != "" {
+		s += " — " + oneLine(d.Why)
+	}
+	if d.Evidence != "" {
+		s += " (" + oneLine(d.Evidence) + ")"
+	}
+	return s + "\n"
+}
+
+// taskMarkdown writes, for a pull request description, how each task was
+// closed and the decisions on it that are in effect.
+func taskMarkdown(s *Store, refs []string) (string, error) {
+	var b strings.Builder
+	for i, ref := range refs {
+		d, err := s.Get(ref)
+		if err != nil {
+			return "", err
+		}
+		ds, err := s.Decisions(DecisionFilter{Tasks: []string{ref}})
+		if err != nil {
+			return "", err
+		}
+		if i > 0 {
+			b.WriteString("\n")
+		}
+		fmt.Fprintf(&b, "### %s\n\n", oneLine(d.Title))
+		switch {
+		case d.Status != statusClosed:
+			fmt.Fprintf(&b, "**Status:** %s, not closed yet\n", strings.ReplaceAll(d.Status, "_", " "))
+		case d.CloseReason != "":
+			fmt.Fprintf(&b, "**What was done:** %s\n", strings.TrimSpace(d.CloseReason))
+		default:
+			b.WriteString("**What was done:** (closed without a reason)\n")
+		}
+		if len(ds) > 0 {
+			b.WriteString("\n**Decisions:**\n\n")
+			for _, x := range ds {
+				b.WriteString(mdDecision(x))
+			}
+		}
+	}
+	return b.String(), nil
 }
 
 const workflow = `# mini-task
@@ -752,7 +814,10 @@ Record the request in mini-task before you start, even when the user does not me
 3. Each time you choose between ways forward, record it then, not at the end:
    mini-task decide "what you chose" --why "why, and what you did not choose" --task <id>
 4. When a task is done: mini-task close <id> --reason "what was done, and why that way"
-5. At the end, tell the user what you closed and what is still open.
+5. When you open a pull request, paste into its description what
+   mini-task log --task <id> --markdown   prints for its tasks (repeat --task for each).
+   Do not write task ids in commit messages: they mean nothing outside mini-task.
+6. At the end, tell the user what you closed and what is still open.
 
 Only for a quick question or a change too small to track, skip this and just answer.
 

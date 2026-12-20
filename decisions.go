@@ -329,7 +329,7 @@ func (s *Store) Decisions(f DecisionFilter) ([]*Decision, error) {
 		if len(f.Tasks) == 0 {
 			return []*Decision{}, nil
 		}
-		where = append(where, "task IN ("+strings.Repeat(", ?", len(f.Tasks))[2:]+")")
+		where = append(where, "task IN ("+placeholders(len(f.Tasks))+")")
 		for _, t := range f.Tasks {
 			args = append(args, t)
 		}
@@ -356,16 +356,20 @@ type LogEntry struct {
 }
 
 // Log puts the creation and close of tasks and the decision log in one
-// timeline. A task shows its latest close only: reopen forgets the earlier one.
-func (s *Store) Log(since time.Time, task string) ([]LogEntry, error) {
+// timeline, of the given tasks only when there are any. A task shows its
+// latest close only: reopen forgets the earlier one.
+func (s *Store) Log(since time.Time, tasks []string) ([]LogEntry, error) {
 	var out []LogEntry
 	err := s.inTx(func(tx *sql.Tx) error {
 		where, args := "1 = 1", []any{}
-		if task != "" {
-			if _, err := lookup(tx, task); err != nil {
-				return err
+		if len(tasks) > 0 {
+			for _, t := range tasks {
+				if _, err := lookup(tx, t); err != nil {
+					return err
+				}
+				args = append(args, t)
 			}
-			where, args = "ref = ?", []any{task}
+			where = "ref IN (" + placeholders(len(tasks)) + ")"
 		}
 		issues, err := queryIssues(tx, "SELECT "+issueCols+" FROM issues WHERE "+where+" ORDER BY id", args...)
 		if err != nil {
@@ -381,8 +385,8 @@ func (s *Store) Log(since time.Time, task string) ([]LogEntry, error) {
 			}
 		}
 		dwhere, dargs := "created_at >= ?", []any{since.Unix()}
-		if task != "" {
-			dwhere, dargs = dwhere+" AND task = ?", append(dargs, task)
+		if len(tasks) > 0 {
+			dwhere, dargs = dwhere+" AND task IN ("+placeholders(len(tasks))+")", append(dargs, args...)
 		}
 		ds, err := queryDecisions(tx, dwhere, dargs...)
 		if err != nil {
@@ -402,6 +406,8 @@ func (s *Store) Log(since time.Time, task string) ([]LogEntry, error) {
 	})
 	return out, err
 }
+
+func placeholders(n int) string { return strings.Repeat(", ?", n)[2:] }
 
 func readDecisionRecords(q dbtx) ([]versioned[decisionRecord], error) {
 	ds, err := queryDecisions(q, "1 = 1")
