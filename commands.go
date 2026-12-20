@@ -56,16 +56,20 @@ func noteReclaimed(rs []Reclaimed) {
 	}
 }
 
-type refList []string
+// refList is a repeatable, comma-separated flag of task or decision ids.
+type refList struct {
+	normalize func(string) (string, error)
+	refs      []string
+}
 
 func (r *refList) String() string { return "" }
 func (r *refList) Set(v string) error {
 	for _, part := range strings.Split(v, ",") {
-		ref, err := normalizeRef(part)
+		ref, err := r.normalize(part)
 		if err != nil {
 			return err
 		}
-		*r = append(*r, ref)
+		r.refs = append(r.refs, ref)
 	}
 	return nil
 }
@@ -74,7 +78,7 @@ func cmdCreate(args []string) error {
 	o := newOpts("create", "<title>")
 	var prio int
 	var desc string
-	var needs refList
+	needs := refList{normalize: normalizeRef}
 	o.fs.IntVar(&prio, "p", 2, "priority, 0 (critical) to 4 (backlog)")
 	o.fs.StringVar(&desc, "d", "", "description")
 	o.fs.Var(&needs, "needs", "task this one must wait for (repeatable, or comma-separated)")
@@ -90,7 +94,7 @@ func cmdCreate(args []string) error {
 		return err
 	}
 	defer s.Close()
-	is, err := s.Create(strings.Join(pos, " "), desc, prio, needs)
+	is, err := s.Create(strings.Join(pos, " "), desc, prio, needs.refs)
 	if err != nil {
 		return err
 	}
@@ -485,20 +489,6 @@ func cmdReclaim(args []string) error {
 	})
 }
 
-type decisionRefList []string
-
-func (r *decisionRefList) String() string { return "" }
-func (r *decisionRefList) Set(v string) error {
-	for _, part := range strings.Split(v, ",") {
-		ref, err := normalizeDecisionRef(part)
-		if err != nil {
-			return err
-		}
-		*r = append(*r, ref)
-	}
-	return nil
-}
-
 func decisionLine(d *Decision) string {
 	var b strings.Builder
 	b.WriteString(d.ID)
@@ -546,7 +536,7 @@ func cmdDecide(args []string) error {
 	o := newOpts("decide", "<what was decided>")
 	var in DecisionInput
 	var task string
-	var supersedes decisionRefList
+	supersedes := refList{normalize: normalizeDecisionRef}
 	o.fs.StringVar(&in.Why, "why", "", "why, and what was not chosen (required)")
 	o.fs.StringVar(&task, "task", "", "the task this decision was made on")
 	o.fs.StringVar(&in.Evidence, "evidence", "", "where it can be checked, such as \"PR #12\"")
@@ -567,7 +557,7 @@ func cmdDecide(args []string) error {
 			return err
 		}
 	}
-	in.Text, in.Supersedes, in.Actor = strings.Join(pos, " "), supersedes, o.who()
+	in.Text, in.Supersedes, in.Actor = strings.Join(pos, " "), supersedes.refs, o.who()
 	s, err := openStore()
 	if err != nil {
 		return err
@@ -701,7 +691,7 @@ func logLine(e LogEntry) string {
 func cmdLog(args []string) error {
 	o := newOpts("log", "")
 	var since string
-	var tasks refList
+	tasks := refList{normalize: normalizeRef}
 	var markdown bool
 	o.fs.StringVar(&since, "since", "", "only what happened in this span (7d, 12h) or since this date (2026-12-01)")
 	o.fs.Var(&tasks, "task", "only this task and the decisions made on it (repeatable, or comma-separated)")
@@ -709,7 +699,7 @@ func cmdLog(args []string) error {
 	if _, err := o.parse(args); err != nil {
 		return err
 	}
-	if markdown && len(tasks) == 0 {
+	if markdown && len(tasks.refs) == 0 {
 		return o.fail("--markdown needs at least one --task")
 	}
 	if markdown && since != "" {
@@ -725,14 +715,14 @@ func cmdLog(args []string) error {
 	}
 	defer s.Close()
 	if markdown {
-		md, err := taskMarkdown(s, tasks)
+		md, err := taskMarkdown(s, tasks.refs)
 		if err != nil {
 			return err
 		}
 		fmt.Print(md)
 		return nil
 	}
-	entries, err := s.Log(from, tasks)
+	entries, err := s.Log(from, tasks.refs)
 	if err != nil {
 		return err
 	}
@@ -752,14 +742,14 @@ func oneLine(s string) string { return strings.Join(strings.Fields(s), " ") }
 
 // mdDecision leaves out ids and keys, which mean nothing to a reader outside mini-task.
 func mdDecision(d *Decision) string {
-	s := "- " + oneLine(d.Text)
+	s := oneLine(d.Text)
 	if d.Why != "" {
 		s += " — " + oneLine(d.Why)
 	}
 	if d.Evidence != "" && !fromMemory(d.Evidence) {
 		s += " (" + oneLine(d.Evidence) + ")"
 	}
-	return s + "\n"
+	return s
 }
 
 // taskMarkdown writes, for a pull request description, how each task was
@@ -790,7 +780,7 @@ func taskMarkdown(s *Store, refs []string) (string, error) {
 		if len(ds) > 0 {
 			b.WriteString("\n**Decisions:**\n\n")
 			for _, x := range ds {
-				b.WriteString(mdDecision(x))
+				b.WriteString("- " + mdDecision(x) + "\n")
 			}
 		}
 	}

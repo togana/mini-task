@@ -130,7 +130,7 @@ func (r *Report) markdown() string {
 	section("Done", items)
 	items = nil
 	for _, d := range r.Decided {
-		it := strings.TrimPrefix(strings.TrimSuffix(mdDecision(d), "\n"), "- ")
+		it := mdDecision(d)
 		if d.Task != "" {
 			it += " — on: " + oneLine(r.title(d.Task))
 		}
