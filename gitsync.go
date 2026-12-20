@@ -102,10 +102,16 @@ func (g *gitRepo) fetch(ctx context.Context) (string, error) {
 	return g.out(ctx, nil, "rev-parse", "--verify", "--quiet", syncTracking+"^{commit}")
 }
 
-func (g *gitRepo) readSnapshot(ctx context.Context, commit string) (tasks, memories []byte, err error) {
+type snapshot struct {
+	tasks, decisions []byte
+	memories         []byte // written by versions before the decision log
+	legacy           bool   // the tree still has memories.jsonl
+}
+
+func (g *gitRepo) readSnapshot(ctx context.Context, commit string) (snap snapshot, err error) {
 	listing, err := g.run(ctx, nil, "ls-tree", "-z", commit)
 	if err != nil {
-		return nil, nil, err
+		return snap, err
 	}
 	blobs := map[string]string{}
 	for _, entry := range bytes.Split(listing, []byte{0}) {
@@ -120,19 +126,23 @@ func (g *gitRepo) readSnapshot(ctx context.Context, commit string) (tasks, memor
 		}
 		return nil, nil
 	}
-	if tasks, err = read("tasks.jsonl"); err != nil {
-		return nil, nil, err
+	_, snap.legacy = blobs["memories.jsonl"]
+	if snap.tasks, err = read("tasks.jsonl"); err != nil {
+		return snap, err
 	}
-	memories, err = read("memories.jsonl")
-	return tasks, memories, err
+	if snap.decisions, err = read("decisions.jsonl"); err != nil {
+		return snap, err
+	}
+	snap.memories, err = read("memories.jsonl")
+	return snap, err
 }
 
-func (g *gitRepo) commit(ctx context.Context, parent string, tasks, memories []byte) (string, error) {
+func (g *gitRepo) commit(ctx context.Context, parent string, tasks, decisions []byte) (string, error) {
 	var tree strings.Builder
 	for _, f := range []struct {
 		name string
 		data []byte
-	}{{"memories.jsonl", memories}, {"tasks.jsonl", tasks}} {
+	}{{"decisions.jsonl", decisions}, {"tasks.jsonl", tasks}} {
 		sha, err := g.out(ctx, f.data, "hash-object", "-w", "--no-filters", "--stdin")
 		if err != nil {
 			return "", err
@@ -171,27 +181,27 @@ func syncRepo(ctx context.Context, s *Store, dir string) (*SyncResult, error) {
 		if round > 0 && tip == parent {
 			return nil, pushErr
 		}
-		var remoteTasks, remoteMemories []byte
+		var remote snapshot
 		if tip != "" {
-			if remoteTasks, remoteMemories, err = g.readSnapshot(ctx, tip); err != nil {
+			if remote, err = g.readSnapshot(ctx, tip); err != nil {
 				return nil, err
 			}
-			imp, err := s.Import(remoteTasks, remoteMemories)
+			imp, err := s.Import(remote.tasks, remote.decisions, remote.memories)
 			if err != nil {
 				return nil, err
 			}
 			res.Tasks += imp.Tasks
-			res.Memories += imp.Memories
+			res.Decisions += imp.Decisions
 			res.Warnings = append(res.Warnings, imp.Warnings...)
 		}
-		tasks, memories, err := s.Export()
+		tasks, decisions, err := s.Export()
 		if err != nil {
 			return nil, err
 		}
-		if tip != "" && bytes.Equal(tasks, remoteTasks) && bytes.Equal(memories, remoteMemories) {
+		if tip != "" && !remote.legacy && bytes.Equal(tasks, remote.tasks) && bytes.Equal(decisions, remote.decisions) {
 			return res, nil
 		}
-		commit, err := g.commit(ctx, tip, tasks, memories)
+		commit, err := g.commit(ctx, tip, tasks, decisions)
 		if err != nil {
 			return nil, err
 		}

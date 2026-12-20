@@ -66,6 +66,35 @@ CREATE UNIQUE INDEX issues_ref ON issues (ref);
 ALTER TABLE memories ADD COLUMN ref TEXT NOT NULL DEFAULT '';
 ALTER TABLE memories ADD COLUMN deleted_at INTEGER;
 `, fillMemoryRefs},
+	{5, `
+CREATE TABLE decisions (
+	id         INTEGER PRIMARY KEY AUTOINCREMENT,
+	ref        TEXT NOT NULL UNIQUE,
+	kind       TEXT NOT NULL CHECK (kind IN ('decision', 'retraction')),
+	text       TEXT NOT NULL DEFAULT '' CHECK (kind = 'retraction' OR text <> ''),
+	why        TEXT NOT NULL DEFAULT '',
+	task       TEXT NOT NULL DEFAULT '',
+	evidence   TEXT NOT NULL DEFAULT '',
+	key        TEXT NOT NULL DEFAULT '',
+	actor      TEXT NOT NULL DEFAULT '',
+	created_at INTEGER NOT NULL
+);
+CREATE INDEX decisions_task ON decisions (task, created_at);
+CREATE INDEX decisions_key ON decisions (key) WHERE key <> '';
+
+-- target is a ref, not a row id: a decision can arrive by sync before the one it supersedes.
+CREATE TABLE supersedes (
+	decision_id INTEGER NOT NULL REFERENCES decisions (id),
+	target      TEXT NOT NULL,
+	PRIMARY KEY (decision_id, target)
+);
+CREATE INDEX supersedes_target ON supersedes (target);
+
+CREATE TRIGGER decisions_never_change BEFORE UPDATE ON decisions
+BEGIN SELECT RAISE(ABORT, 'decisions are never changed: add one that supersedes it'); END;
+CREATE TRIGGER decisions_never_go BEFORE DELETE ON decisions
+BEGIN SELECT RAISE(ABORT, 'decisions are never deleted: add one that supersedes it'); END;
+`, memoriesToDecisions},
 }
 
 var schemaVersion = migrations[len(migrations)-1].version
@@ -116,13 +145,6 @@ type Reclaimed struct {
 	LeaseExpiredAt time.Time `json:"lease_expired_at"`
 }
 
-type Memory struct {
-	ID        string    `json:"id"`
-	Key       string    `json:"key,omitempty"`
-	Text      string    `json:"text"`
-	UpdatedAt time.Time `json:"updated_at"`
-}
-
 type Stats struct {
 	Ready      int `json:"ready"`
 	Blocked    int `json:"blocked"`
@@ -144,8 +166,9 @@ type dbtx interface {
 func randomSuffix() string { return strings.ToLower(rand.Text()[:6]) }
 
 var (
-	newRef       = func() string { return "mt-" + randomSuffix() }
-	newMemoryRef = func() string { return "mm-" + randomSuffix() }
+	newRef         = func() string { return "mt-" + randomSuffix() }
+	newMemoryRef   = func() string { return "mm-" + randomSuffix() }
+	newDecisionRef = func() string { return "md-" + randomSuffix() }
 )
 
 func keyRef(key string) string {
@@ -155,7 +178,9 @@ func keyRef(key string) string {
 
 func normalizeRef(s string) (string, error) { return normalizePrefixed(s, "mt-", "task") }
 
-func normalizeMemoryRef(s string) (string, error) { return normalizePrefixed(s, "mm-", "memory") }
+func normalizeDecisionRef(s string) (string, error) {
+	return normalizePrefixed(s, "md-", "decision")
+}
 
 func normalizePrefixed(s, prefix, what string) (string, error) {
 	t := strings.TrimPrefix(strings.TrimPrefix(strings.ToLower(strings.TrimSpace(s)), "#"), prefix)
@@ -854,88 +879,4 @@ func (s *Store) Stats() (Stats, error) {
 		COALESCE(SUM(status = 'in_progress'), 0),
 		COALESCE(SUM(status = 'closed'), 0) FROM issues`).Scan(&st.Ready, &st.Blocked, &st.InProgress, &st.Closed)
 	return st, err
-}
-
-func (s *Store) Remember(key, text string) (*Memory, error) {
-	if strings.TrimSpace(text) == "" {
-		return nil, errors.New("memory text must not be empty")
-	}
-	var out *Memory
-	err := s.inTx(func(tx *sql.Tx) error {
-		now := s.now().Unix()
-		var id int64
-		if key == "" {
-			for range 10 {
-				err := tx.QueryRow(`INSERT INTO memories (ref, text, updated_at) VALUES (?, ?, ?)
-					ON CONFLICT (ref) DO NOTHING RETURNING id`, newMemoryRef(), text, now).Scan(&id)
-				if !errors.Is(err, sql.ErrNoRows) {
-					if err != nil {
-						return err
-					}
-					break
-				}
-			}
-			if id == 0 {
-				return errors.New("could not find an unused memory id")
-			}
-		} else if err := tx.QueryRow(`INSERT INTO memories (ref, key, text, updated_at) VALUES (?, ?, ?, ?)
-			ON CONFLICT (key) DO UPDATE SET text = excluded.text, deleted_at = NULL,
-				updated_at = MAX(excluded.updated_at, memories.updated_at + 1)
-			RETURNING id`, keyRef(key), key, text, now).Scan(&id); err != nil {
-			return err
-		}
-		ms, err := queryMemories(tx, "id = ?", id)
-		if err != nil {
-			return err
-		}
-		out = &ms[0]
-		return nil
-	})
-	return out, err
-}
-
-func (s *Store) Forget(keyOrRef string) (string, error) {
-	var ref string
-	err := s.inTx(func(tx *sql.Tx) error {
-		var deleted sql.NullInt64
-		err := tx.QueryRow("SELECT ref, deleted_at FROM memories WHERE key = ?", keyOrRef).Scan(&ref, &deleted)
-		if errors.Is(err, sql.ErrNoRows) {
-			if r, nerr := normalizeMemoryRef(keyOrRef); nerr == nil {
-				err = tx.QueryRow("SELECT ref, deleted_at FROM memories WHERE ref = ?", r).Scan(&ref, &deleted)
-			}
-		}
-		switch {
-		case errors.Is(err, sql.ErrNoRows):
-			return fmt.Errorf("no memory with key or id %q", keyOrRef)
-		case err != nil:
-			return err
-		case deleted.Valid:
-			return fmt.Errorf("%s is already forgotten", ref)
-		}
-		now := s.now().Unix()
-		_, err = tx.Exec("UPDATE memories SET deleted_at = ?, "+bumpUpdated+" WHERE ref = ?", now, now, ref)
-		return err
-	})
-	return ref, err
-}
-
-func (s *Store) Memories() ([]Memory, error) { return queryMemories(s.db, "deleted_at IS NULL") }
-
-func queryMemories(q dbtx, where string, args ...any) ([]Memory, error) {
-	rows, err := q.Query("SELECT ref, COALESCE(key, ''), text, updated_at FROM memories WHERE "+where+" ORDER BY id", args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	out := []Memory{}
-	for rows.Next() {
-		var m Memory
-		var at int64
-		if err := rows.Scan(&m.ID, &m.Key, &m.Text, &at); err != nil {
-			return nil, err
-		}
-		m.UpdatedAt = unix(at)
-		out = append(out, m)
-	}
-	return out, rows.Err()
 }

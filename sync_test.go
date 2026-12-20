@@ -15,20 +15,20 @@ func clockAt(s *Store, at time.Time) *time.Time {
 
 func export(t *testing.T, s *Store) string {
 	t.Helper()
-	tasks, memories, err := s.Export()
+	tasks, decisions, err := s.Export()
 	if err != nil {
 		t.Fatal(err)
 	}
-	return string(tasks) + "---\n" + string(memories)
+	return string(tasks) + "---\n" + string(decisions)
 }
 
 func importInto(t *testing.T, dst, src *Store) ImportResult {
 	t.Helper()
-	tasks, memories, err := src.Export()
+	tasks, decisions, err := src.Export()
 	if err != nil {
 		t.Fatal(err)
 	}
-	res, err := dst.Import(tasks, memories)
+	res, err := dst.Import(tasks, decisions, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -50,10 +50,12 @@ func TestExportImportRoundTrip(t *testing.T) {
 	a.Claim(held.ID, "w1", ttl)
 	a.Claim(done.ID, "w1", ttl)
 	a.CloseIssue(done.ID, "w1", "shipped", false)
-	a.Remember("", "free text")
-	a.Remember("build", "make all")
-	a.Remember("gone", "old")
-	a.Forget("gone")
+	mustDecide(t, a, DecisionInput{Text: "free text"})
+	mustDecide(t, a, DecisionInput{Text: "make all", Key: "build", Why: "one entry point", Task: done.ID, Evidence: "PR #1"})
+	mustDecide(t, a, DecisionInput{Text: "old", Key: "gone"})
+	if _, err := a.Forget("gone", "w1", "no longer true"); err != nil {
+		t.Fatal(err)
+	}
 
 	tasks, _, err := a.Export()
 	if err != nil {
@@ -72,8 +74,8 @@ func TestExportImportRoundTrip(t *testing.T) {
 
 	b, _ := newStore(t)
 	res := importInto(t, b, a)
-	if res.Tasks != 4 || res.Memories != 3 {
-		t.Fatalf("imported %+v, want 4 tasks and 3 memories", res)
+	if res.Tasks != 4 || res.Decisions != 4 || len(res.Warnings) != 0 {
+		t.Fatalf("imported %+v, want 4 tasks and 4 decision lines", res)
 	}
 	if got, want := export(t, b), export(t, a); got != want {
 		t.Fatalf("export after round trip differs:\n%s\nwant\n%s", got, want)
@@ -81,7 +83,7 @@ func TestExportImportRoundTrip(t *testing.T) {
 	if d, _ := b.Get(second.ID); len(d.DependsOn) != 1 || d.DependsOn[0].ID != first.ID {
 		t.Fatalf("%s depends on %+v, want %s", second.ID, d.DependsOn, first.ID)
 	}
-	if res := importInto(t, b, a); res.Tasks != 0 || res.Memories != 0 {
+	if res := importInto(t, b, a); res.Tasks != 0 || res.Decisions != 0 {
 		t.Fatalf("second import changed %+v, want nothing", res)
 	}
 }
@@ -102,8 +104,8 @@ func TestImportNewerWins(t *testing.T) {
 		t.Fatalf("title = %q, want the newer %q", got.Title, title)
 	}
 
-	tasks, memories, _ := strings.Cut(stale, "---\n")
-	if res, err := a.Import([]byte(tasks), []byte(memories)); err != nil || res.Tasks != 0 {
+	tasks, decisions, _ := strings.Cut(stale, "---\n")
+	if res, err := a.Import([]byte(tasks), []byte(decisions), nil); err != nil || res.Tasks != 0 {
 		t.Fatalf("import of an older version = %+v, %v; want nothing imported", res, err)
 	}
 	if got, _ := a.Get(is.ID); got.Title != title || !got.UpdatedAt.Equal(*later) {
@@ -124,10 +126,10 @@ func TestImportTieIsDecidedTheSameOnBothSides(t *testing.T) {
 	b.Update(is.ID, Changes{Title: &y})
 	ta, ma, _ := a.Export()
 	tb, mb, _ := b.Export()
-	if _, err := a.Import(tb, mb); err != nil {
+	if _, err := a.Import(tb, mb, nil); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := b.Import(ta, ma); err != nil {
+	if _, err := b.Import(ta, ma, nil); err != nil {
 		t.Fatal(err)
 	}
 	if ea, eb := export(t, a), export(t, b); ea != eb {
@@ -187,11 +189,11 @@ func TestImportBreaksCyclesTheSameOnBothSides(t *testing.T) {
 	}
 	ta, ma, _ := a.Export()
 	tb, mb, _ := b.Export()
-	ra, err := a.Import(tb, mb)
+	ra, err := a.Import(tb, mb, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	rb, err := b.Import(ta, ma)
+	rb, err := b.Import(ta, ma, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -225,45 +227,13 @@ func TestImportRefusesTwoLegacyTasksWithTheSameNumber(t *testing.T) {
 	mustCreate(t, b, "b's first task", 2)
 	newRef = orig
 	mustCreate(t, b, "b's second task", 2)
-	a.Remember("k", "kept")
+	mustDecide(t, a, DecisionInput{Text: "kept", Key: "k"})
 	before := export(t, a)
 	tb, mb, _ := b.Export()
-	if _, err := a.Import(tb, mb); !errors.Is(err, errLegacyRefClash) || !strings.Contains(err.Error(), "mt-1 ") {
+	if _, err := a.Import(tb, mb, nil); !errors.Is(err, errLegacyRefClash) || !strings.Contains(err.Error(), "mt-1 ") {
 		t.Fatalf("err = %v, want the legacy clash naming mt-1", err)
 	}
 	if after := export(t, a); after != before {
 		t.Fatalf("a failed import changed the database:\n%s\nwant\n%s", after, before)
-	}
-}
-
-func TestForgettingTravelsAndRememberingRevives(t *testing.T) {
-	a, _ := newStore(t)
-	b, _ := newStore(t)
-	start := time.Unix(1_800_000_000, 0)
-	clockAt(a, start)
-	a.Remember("db", "postgres 16")
-	a.Remember("", "free text")
-	importInto(t, b, a)
-	clockAt(a, start.Add(time.Minute))
-	if _, err := a.Forget("db"); err != nil {
-		t.Fatal(err)
-	}
-	if res := importInto(t, b, a); res.Memories != 1 {
-		t.Fatalf("imported %+v, want the tombstone", res)
-	}
-	if ms, _ := b.Memories(); len(ms) != 1 || ms[0].Text != "free text" {
-		t.Fatalf("memories on b = %+v, want only the free one", ms)
-	}
-	if ea, eb := export(t, a), export(t, b); ea != eb {
-		t.Fatalf("exports differ:\n%s\n%s", ea, eb)
-	}
-	clockAt(b, start.Add(2*time.Minute))
-	if _, err := b.Remember("db", "postgres 17"); err != nil {
-		t.Fatal(err)
-	}
-	importInto(t, a, b)
-	ms, _ := a.Memories()
-	if len(ms) != 2 || ms[0].Key != "db" || ms[0].Text != "postgres 17" {
-		t.Fatalf("memories on a = %+v, want db revived as postgres 17", ms)
 	}
 }

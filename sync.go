@@ -26,6 +26,8 @@ type taskRecord struct {
 	Needs       []string `json:"needs"`
 }
 
+// memoryRecord is a line of the memories.jsonl that versions before the
+// decision log wrote; it is only read, to bring those memories over.
 type memoryRecord struct {
 	Ref       string `json:"ref"`
 	Key       string `json:"key"`
@@ -35,9 +37,9 @@ type memoryRecord struct {
 }
 
 type ImportResult struct {
-	Tasks    int      `json:"tasks_imported"`
-	Memories int      `json:"memories_imported"`
-	Warnings []string `json:"warnings,omitempty"`
+	Tasks     int      `json:"tasks_imported"`
+	Decisions int      `json:"decisions_imported"`
+	Warnings  []string `json:"warnings,omitempty"`
 }
 
 type versioned[T any] struct {
@@ -118,25 +120,6 @@ func readEdges(q dbtx) ([][2]string, error) {
 	return out, rows.Err()
 }
 
-func readMemoryRecords(q dbtx) ([]versioned[memoryRecord], error) {
-	rows, err := q.Query("SELECT ref, COALESCE(key, ''), text, updated_at, deleted_at FROM memories ORDER BY ref")
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	out := []versioned[memoryRecord]{}
-	for rows.Next() {
-		var r memoryRecord
-		var deleted sql.NullInt64
-		if err := rows.Scan(&r.Ref, &r.Key, &r.Text, &r.UpdatedAt, &deleted); err != nil {
-			return nil, err
-		}
-		r.DeletedAt = optInt(deleted)
-		out = append(out, versioned[memoryRecord]{r, canonical(r), r.UpdatedAt})
-	}
-	return out, rows.Err()
-}
-
 func optInt(n sql.NullInt64) *int64 {
 	if !n.Valid {
 		return nil
@@ -153,20 +136,20 @@ func joinLines[T any](vs []versioned[T]) []byte {
 	return buf.Bytes()
 }
 
-func (s *Store) Export() (tasks, memories []byte, err error) {
+func (s *Store) Export() (tasks, decisions []byte, err error) {
 	err = s.inTx(func(tx *sql.Tx) error {
 		ts, _, err := readTasks(tx)
 		if err != nil {
 			return err
 		}
-		ms, err := readMemoryRecords(tx)
+		ds, err := readDecisionRecords(tx)
 		if err != nil {
 			return err
 		}
-		tasks, memories = joinLines(ts), joinLines(ms)
+		tasks, decisions = joinLines(ts), joinLines(ds)
 		return nil
 	})
-	return tasks, memories, err
+	return tasks, decisions, err
 }
 
 func parseLines[T any](name string, data []byte, ref func(T) string, at func(T) int64) (map[string]versioned[T], error) {
@@ -194,23 +177,39 @@ var legacyRef = regexp.MustCompile(`^mt-[0-9]+$`)
 
 var errLegacyRefClash = errors.New("exists on both machines as different tasks (both databases numbered their tasks before random ids); nothing was imported")
 
-func (s *Store) Import(tasks, memories []byte) (ImportResult, error) {
+// Import takes in another machine's tasks.jsonl and decisions.jsonl, and the
+// memories.jsonl of a version before the decision log if the branch still has one.
+func (s *Store) Import(tasks, decisions, legacyMemories []byte) (ImportResult, error) {
 	var res ImportResult
 	remoteTasks, err := parseLines("tasks.jsonl", tasks,
 		func(r taskRecord) string { return r.Ref }, func(r taskRecord) int64 { return r.UpdatedAt })
 	if err != nil {
 		return res, err
 	}
-	remoteMems, err := parseLines("memories.jsonl", memories,
+	remoteDecisions, err := parseLines("decisions.jsonl", decisions,
+		func(r decisionRecord) string { return r.Ref }, func(r decisionRecord) int64 { return r.CreatedAt })
+	if err != nil {
+		return res, err
+	}
+	mems, err := parseLines("memories.jsonl", legacyMemories,
 		func(r memoryRecord) string { return r.Ref }, func(r memoryRecord) int64 { return r.UpdatedAt })
 	if err != nil {
 		return res, err
+	}
+	recs := make([]decisionRecord, 0, len(remoteDecisions))
+	for _, d := range remoteDecisions {
+		recs = append(recs, d.rec)
+	}
+	for _, m := range mems {
+		recs = append(recs, legacyDecisions(m.rec)...)
 	}
 	err = s.inTx(func(tx *sql.Tx) (err error) {
 		if res.Tasks, res.Warnings, err = importTasks(tx, remoteTasks); err != nil {
 			return err
 		}
-		res.Memories, err = importMemories(tx, remoteMems)
+		var forks []string
+		res.Decisions, forks, err = importDecisions(tx, recs)
+		res.Warnings = append(res.Warnings, forks...)
 		return err
 	})
 	if err != nil {
@@ -377,32 +376,27 @@ func findCycle(graph map[string][]string) []string {
 	return nil
 }
 
-func importMemories(tx dbtx, remote map[string]versioned[memoryRecord]) (int, error) {
-	locals, err := readMemoryRecords(tx)
-	if err != nil {
-		return 0, err
-	}
-	local := map[string]versioned[memoryRecord]{}
-	for _, l := range locals {
-		local[l.rec.Ref] = l
-	}
-	var winners []memoryRecord
-	for ref, r := range remote {
-		if l, ok := local[ref]; !ok || newer(l, r) {
-			winners = append(winners, r.rec)
-		}
-	}
-	slices.SortFunc(winners, func(a, b memoryRecord) int {
-		return cmp.Or(cmp.Compare(a.UpdatedAt, b.UpdatedAt), cmp.Compare(a.Ref, b.Ref))
+// Decisions are never changed, so taking in another machine's is a union by id.
+func importDecisions(tx dbtx, recs []decisionRecord) (int, []string, error) {
+	slices.SortFunc(recs, func(a, b decisionRecord) int {
+		return cmp.Or(cmp.Compare(a.CreatedAt, b.CreatedAt), cmp.Compare(a.Ref, b.Ref))
 	})
-	for _, w := range winners {
-		key := sql.NullString{String: w.Key, Valid: w.Key != ""}
-		if _, err := tx.Exec(`INSERT INTO memories (ref, key, text, updated_at, deleted_at) VALUES (?, ?, ?, ?, ?)
-			ON CONFLICT (ref) DO UPDATE SET key = excluded.key, text = excluded.text,
-				updated_at = excluded.updated_at, deleted_at = excluded.deleted_at`,
-			w.Ref, key, w.Text, w.UpdatedAt, w.DeletedAt); err != nil {
-			return 0, fmt.Errorf("import %s: %w", w.Ref, err)
+	added := map[string]bool{}
+	for _, r := range recs {
+		if r.Kind != kindDecision && r.Kind != kindRetraction {
+			return 0, nil, fmt.Errorf("decision %s: unknown kind %q", r.Ref, r.Kind)
+		}
+		ok, err := insertDecision(tx, r)
+		if err != nil {
+			return 0, nil, err
+		}
+		if ok {
+			added[r.Ref] = true
 		}
 	}
-	return len(winners), nil
+	if len(added) == 0 {
+		return 0, nil, nil
+	}
+	warnings, err := decisionForks(tx, added)
+	return len(added), warnings, err
 }

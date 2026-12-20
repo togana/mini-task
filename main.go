@@ -31,7 +31,7 @@ type command struct {
 var commands = []command{
 	{"init", "", "create the task database for this project", cmdInit},
 	{"setup", "claude", "install agent hooks (prime at session start, heartbeat while working, sync after each turn)", cmdSetup},
-	{"prime", "", "print the workflow, your claimed tasks and project memories", cmdPrime},
+	{"prime", "", "print the workflow, your claimed tasks and the decisions in effect", cmdPrime},
 	{"create", "<title>", "add a task", cmdCreate},
 	{"show", "<id>", "show one task with its dependencies", cmdShow},
 	{"list", "", "list tasks (closed ones with --all)", cmdList},
@@ -44,10 +44,14 @@ var commands = []command{
 	{"heartbeat", "[id]", "keep your claims alive", cmdHeartbeat},
 	{"release", "<id>", "give a claimed task back", cmdRelease},
 	{"reclaim", "", "take back tasks whose worker stopped heartbeating", cmdReclaim},
-	{"remember", "<text>", "store a durable project fact", cmdRemember},
-	{"forget", "<key|id>", "forget a memory", cmdForget},
-	{"memories", "", "list memories", cmdMemories},
-	{"sync", "", "share tasks and memories with other machines through git", cmdSync},
+	{"decide", "<text> --why <reason>", "record a decision (--task, --key, --supersedes, --evidence)", cmdDecide},
+	{"decisions", "", "list the decisions in effect (--all: superseded ones too)", cmdDecisions},
+	{"log", "", "tasks and decisions as one timeline (--since 7d, --task <id>, --markdown)", cmdLog},
+	{"report", "", "what was done, decided, in progress and blocked (--since 1d, --markdown)", cmdReport},
+	{"remember", "<text>", "decide with no task and no required --why", cmdRemember},
+	{"forget", "<key|id>", "retract a decision: adds a line, deletes nothing", cmdForget},
+	{"memories", "", "same as decisions", cmdMemories},
+	{"sync", "", "share tasks and decisions with other machines through git", cmdSync},
 	{"where", "", "show which database and actor are in effect", cmdWhere},
 }
 

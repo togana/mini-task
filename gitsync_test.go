@@ -88,20 +88,20 @@ func TestSyncBetweenTwoClonesConverges(t *testing.T) {
 	a := mustCreate(t, x, "schema", 1)
 	b := mustCreate(t, x, "api", 2, a.ID)
 	x.Claim(a.ID, "wx", ttl)
-	x.Remember("db", "postgres on x")
+	mustDecide(t, x, DecisionInput{Text: "postgres on x", Key: "db"})
 	c := mustCreate(t, y, "docs", 3)
 	y.Claim(c.ID, "wy", ttl)
 	y.CloseIssue(c.ID, "wy", "written", false)
-	y.Remember("", "free note")
-	y.Remember("db", "postgres on y")
-	y.Remember("tmp", "scratch")
-	y.Forget("tmp")
+	mustDecide(t, y, DecisionInput{Text: "free note"})
+	mustDecide(t, y, DecisionInput{Text: "postgres on y", Key: "db"})
+	mustDecide(t, y, DecisionInput{Text: "scratch", Key: "tmp"})
+	y.Forget("tmp", "wy", "")
 
 	if res := syncOK(t, x, xdir); !res.Pushed || res.Tasks != 0 {
 		t.Fatalf("first sync = %+v, want a push and nothing imported", res)
 	}
-	if res := syncOK(t, y, ydir); !res.Pushed || res.Tasks != 2 {
-		t.Fatalf("y sync = %+v, want x's 2 tasks and a push", res)
+	if res := syncOK(t, y, ydir); !res.Pushed || res.Tasks != 2 || len(res.Warnings) != 1 || !strings.Contains(res.Warnings[0], `under the key "db"`) {
+		t.Fatalf("y sync = %+v, want x's 2 tasks, a push and a warning that db was decided on both", res)
 	}
 	if res := syncOK(t, x, xdir); res.Pushed || res.Tasks != 1 {
 		t.Fatalf("x sync = %+v, want y's task and no push", res)
@@ -115,15 +115,15 @@ func TestSyncBetweenTwoClonesConverges(t *testing.T) {
 	if err := y.AddDep(c.ID, b.ID); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := y.Forget("db"); err != nil {
-		t.Fatal(err)
+	if d, err := y.Forget("db", "wy", ""); err != nil || len(d.Supersedes) != 2 {
+		t.Fatalf("forget db on y = %+v, %v; want both machines' decisions retracted", d, err)
 	}
 	syncOK(t, y, ydir)
 	syncOK(t, x, xdir)
 	syncOK(t, y, ydir)
 	requireSame(t, x, y)
-	if ms, _ := x.Memories(); len(ms) != 1 || ms[0].Text != "free note" {
-		t.Fatalf("memories on x = %+v, want only the free note", ms)
+	if ds, _ := x.Decisions(DecisionFilter{}); len(ds) != 1 || ds[0].Text != "free note" {
+		t.Fatalf("decisions on x = %+v, want only the free note", ds)
 	}
 	if got, _ := x.Get(c.ID); len(got.DependsOn) != 1 || got.DependsOn[0].ID != b.ID {
 		t.Fatalf("%s on x depends on %+v, want %s", c.ID, got.DependsOn, b.ID)
@@ -134,7 +134,7 @@ func TestSyncBetweenTwoClonesConverges(t *testing.T) {
 		s   *Store
 		dir string
 	}{{x, xdir}, {y, ydir}} {
-		if res := syncOK(t, side.s, side.dir); res.Pushed || res.Tasks+res.Memories != 0 {
+		if res := syncOK(t, side.s, side.dir); res.Pushed || res.Tasks+res.Decisions != 0 {
 			t.Fatalf("settled sync = %+v, want nothing", res)
 		}
 	}
@@ -324,4 +324,46 @@ func TestQuietSyncReturnsTheLegacyClash(t *testing.T) {
 	if err := quietSync(ydir); err == nil || errors.Is(err, errLegacyRefClash) {
 		t.Fatalf("quiet sync with an unreachable origin: err = %v, want another failure", err)
 	}
+}
+
+func TestSyncMovesTheMemoriesOfAnOldBranchIntoDecisions(t *testing.T) {
+	origin := newOrigin(t)
+	xdir, x := newClone(t, origin)
+	ydir, y := newClone(t, origin)
+	mustCreate(t, x, "a task", 2)
+	tasks, _, _ := x.Export()
+	memories := `{"ref":"mm-zobtv5","key":"","text":"bump the minor version","updated_at":1800000000,"deleted_at":null}` + "\n"
+	files := t.TempDir()
+	var tree strings.Builder
+	for name, data := range map[string]string{"memories.jsonl": memories, "tasks.jsonl": string(tasks)} {
+		path := filepath.Join(files, name)
+		if err := os.WriteFile(path, []byte(data), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		tree.WriteString("100644 blob " + git(t, xdir, "hash-object", "-w", path) + "\t" + name + "\n")
+	}
+	cmd := exec.Command("git", "mktree")
+	cmd.Dir, cmd.Stdin = xdir, strings.NewReader(tree.String())
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	commit := git(t, xdir, "-c", "user.name=old", "-c", "user.email=old@localhost", "commit-tree", "-m", "old sync", strings.TrimSpace(string(out)))
+	git(t, xdir, "push", "--quiet", "origin", commit+":"+syncBranch)
+
+	res := syncOK(t, y, ydir)
+	if res.Decisions != 1 || !res.Pushed {
+		t.Fatalf("sync of an old branch = %+v, want the memory taken in and a push", res)
+	}
+	if ds, _ := y.Decisions(DecisionFilter{}); len(ds) != 1 || ds[0].ID != "md-zobtv5" {
+		t.Fatalf("decisions = %+v, want md-zobtv5", ds)
+	}
+	if files := git(t, origin, "ls-tree", "--name-only", syncBranch); files != "decisions.jsonl\ntasks.jsonl" {
+		t.Fatalf("branch holds\n%s\nwant decisions.jsonl and tasks.jsonl only", files)
+	}
+	if res := syncOK(t, y, ydir); res.Pushed || res.Decisions != 0 {
+		t.Fatalf("second sync = %+v, want nothing", res)
+	}
+	syncOK(t, x, xdir)
+	requireSame(t, x, y)
 }
