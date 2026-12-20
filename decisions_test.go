@@ -572,3 +572,19 @@ func TestReportIsHeadedByTheRepositoryNotTheWorktree(t *testing.T) {
 		t.Fatalf("repoName in a worktree = %q, want myrepo", got)
 	}
 }
+
+func TestAMemoryForgottenOnOneMachineOnlyStillConverges(t *testing.T) {
+	kept := `{"ref":"mm-zobtv5","key":"","text":"t","updated_at":1800000000,"deleted_at":null}` + "\n"
+	forgotten := `{"ref":"mm-zobtv5","key":"","text":"t","updated_at":1800000100,"deleted_at":1800000100}` + "\n"
+	a, _ := newStore(t)
+	b, _ := newStore(t)
+	if _, err := a.Import(nil, nil, []byte(kept)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.Import(nil, nil, []byte(forgotten)); err != nil {
+		t.Fatal(err)
+	}
+	importInto(t, a, b)
+	importInto(t, b, a)
+	requireSame(t, a, b)
+}

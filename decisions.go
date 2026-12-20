@@ -71,19 +71,21 @@ func hashRef(prefix string, parts ...string) string {
 
 // legacyDecisions turns a memory from schema 4 or a memories.jsonl into
 // decision rows. Every machine must turn the same memory into the same rows,
-// or the next sync would carry each memory twice. A memory without a key never
-// changes, so its id carries over; a keyed one kept its id across rewrites,
-// so two machines can hold different texts under it, and its id comes from
-// the content instead: two such versions surface as two live decisions with
-// the same key rather than diverging unnoticed.
+// or the next sync would carry each memory twice; and one ref must never
+// stand for two different rows, which no sync could reconcile, since
+// decisions are never changed. A live memory without a key never changes, so
+// its id carries over. Forgetting moves its time, and a keyed one kept its id
+// across rewrites, so those take their id from the content: a machine that
+// had not caught up then adds a second decision, which shows as such (two
+// live under one key) instead of the machines disagreeing forever.
 func legacyDecisions(m memoryRecord) []decisionRecord {
-	ref := "md-" + strings.TrimPrefix(m.Ref, "mm-")
-	if m.Key != "" {
-		ref = hashRef("md-", m.Ref, m.Key, m.Text, strconv.FormatInt(m.UpdatedAt, 10))
-	}
 	at := m.UpdatedAt
 	if m.DeletedAt != nil {
 		at = *m.DeletedAt
+	}
+	ref := "md-" + strings.TrimPrefix(m.Ref, "mm-")
+	if m.Key != "" || m.DeletedAt != nil {
+		ref = hashRef("md-", m.Ref, m.Key, m.Text, strconv.FormatInt(at, 10))
 	}
 	out := []decisionRecord{{Ref: ref, Kind: kindDecision, Text: m.Text, Key: m.Key,
 		Evidence: "memory " + m.Ref, Supersedes: []string{}, CreatedAt: at}}
