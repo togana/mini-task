@@ -1,5 +1,9 @@
 # Changelog
 
+## [v0.3.1](https://github.com/togana/mini-task/compare/v0.3.0...v0.3.1) - 2026-12-20
+
+- fix: Markdown の出力で、記憶から移った決定の ID を出さない by @togana in https://github.com/togana/mini-task/pull/16
+
 ## [v0.3.0](https://github.com/togana/mini-task/compare/v0.2.1...v0.3.0) - 2026-12-20
 
 - feat: 記憶を書き換えない決定ログにまとめ、PR 用の log --markdown と日報の report を足す by @togana in https://github.com/togana/mini-task/pull/14
