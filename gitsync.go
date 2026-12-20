@@ -274,7 +274,7 @@ func (s *Store) RecordSync(syncErr error) error {
 }
 
 func errorLine(err error) string {
-	msg := oneLine(err.Error())
+	msg := strings.TrimRight(oneLine(err.Error()), ".")
 	if r := []rune(msg); len(r) > maxErrorLen {
 		msg = string(r[:maxErrorLen]) + "…"
 	}

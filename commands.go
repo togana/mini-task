@@ -883,10 +883,8 @@ func cmdPrime(args []string) error {
 	if err != nil {
 		return err
 	}
-	sync, err := s.SyncState()
-	if err != nil {
-		return err
-	}
+	// Only a notice: a state that cannot be read is no reason to fail the hook.
+	sync, _ := s.SyncState()
 	alert := syncAlert(sync, s.now())
 	var syncOut any
 	if sync != nil {
