@@ -800,6 +800,9 @@ Record the request in mini-task before you start, even when the user does not me
 4. When a task is done: mini-task close <id> --reason "what was done, and why that way"
 5. When you open a pull request, paste into its description what
    mini-task log --task <id> --markdown   prints for its tasks (repeat --task for each).
+   Before opening it, read the whole description and replace tokens, passwords, keys, private
+   URLs and host names, local paths and personal data with a note such as [redacted: token].
+   Failed commands and errors kept in the log often carry them.
    Do not write task ids in commit messages: they mean nothing outside mini-task.
 6. At the end, tell the user what you closed and what is still open.
 

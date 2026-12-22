@@ -116,8 +116,9 @@ mini-task log --since 7d                  # タスクの作成・close と決定
 mini-task log --task mt-k3xq7d --task mt-p2c9zd --markdown
 ```
 
-タスクごとに、close の理由と、生きている決定を Markdown で出します。PR の本文にそのまま貼れます。
+タスクごとに、close の理由と、生きている決定を Markdown で出します。PR の本文に貼れる形です。
 覆された決定と、タスクや決定の ID は出しません。`--task` は繰り返すかカンマ区切りで並べます。
+記録した文はそのまま出るので、トークンや社内の URL が混ざっていないかを、貼る前に見て伏せてください。`prime` もエージェントにそう伝えます。
 
 ### 日報
 
