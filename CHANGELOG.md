@@ -1,5 +1,9 @@
 # Changelog
 
+## [v0.5.1](https://github.com/togana/mini-task/compare/v0.5.0...v0.5.1) - 2026-12-22
+
+- feat: PR に経緯を貼る前に秘密を伏せるよう、prime で案内する by @togana in https://github.com/togana/mini-task/pull/23
+
 ## [v0.5.0](https://github.com/togana/mini-task/compare/v0.4.0...v0.5.0) - 2026-12-22
 
 - feat: タスクと決定ログを git のブランチで共有する sync をなくす by @togana in https://github.com/togana/mini-task/pull/21
