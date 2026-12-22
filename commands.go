@@ -1,7 +1,6 @@
 package main
 
 import (
-	"context"
 	"errors"
 	"flag"
 	"fmt"
@@ -841,15 +840,9 @@ Lines are never rewritten or deleted; a later decision supersedes an earlier one
 func cmdPrime(args []string) error {
 	o := newOpts("prime", "")
 	var hook bool
-	o.fs.BoolVar(&hook, "hook", false, "for a session-start hook: sync quietly first; without a database, print a hint and succeed")
+	o.fs.BoolVar(&hook, "hook", false, "for a session-start hook: without a database, print a hint and succeed")
 	if _, err := o.parse(args); err != nil {
 		return err
-	}
-	// Claude Code runs the hooks of one event in parallel, so a sync hook of
-	// its own could finish after prime has printed.
-	var syncErr error
-	if dir, err := os.Getwd(); hook && err == nil {
-		syncErr = quietSync(dir)
 	}
 	s, err := openStore()
 	if err != nil {
@@ -883,31 +876,13 @@ func cmdPrime(args []string) error {
 	if err != nil {
 		return err
 	}
-	// Only a notice: a state that cannot be read is no reason to fail the hook.
-	sync, _ := s.SyncState()
-	alert := syncAlert(sync, s.now())
-	var syncOut any
-	if sync != nil {
-		syncOut = struct {
-			*SyncState
-			Alert string `json:"alert,omitempty"`
-		}{sync, alert}
-	}
 	out := struct {
 		Actor      string      `json:"actor"`
 		InProgress []*Issue    `json:"in_progress"`
 		Decisions  []*Decision `json:"decisions"`
 		Stats      Stats       `json:"stats"`
-		Sync       any         `json:"sync"`
-	}{actor, mine, ds, st, syncOut}
+	}{actor, mine, ds, st}
 	return o.emit(out, func() {
-		switch {
-		case errors.Is(syncErr, errLegacyRefClash):
-			fmt.Printf("mini-task sync has stopped: %v. Run 'mini-task sync' for details.\n\n", syncErr)
-		case alert != "":
-			fmt.Println(alert)
-			fmt.Println()
-		}
 		fmt.Printf(workflow, actor)
 		fmt.Println("\n## Your claimed tasks")
 		fmt.Println()
@@ -956,46 +931,5 @@ func cmdWhere(args []string) error {
 			fmt.Println("          (not created yet: run 'mini-task init')")
 		}
 		fmt.Println("actor:   ", o.who())
-	})
-}
-
-func cmdSync(args []string) error {
-	o := newOpts("sync", "")
-	var quiet bool
-	o.fs.BoolVar(&quiet, "quiet", false, "for hooks: do nothing until the sync branch exists, print nothing, never fail")
-	if _, err := o.parse(args); err != nil {
-		return err
-	}
-	dir, err := os.Getwd()
-	if quiet {
-		if err == nil {
-			quietSync(dir)
-		}
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	s, err := openStore()
-	if err != nil {
-		return err
-	}
-	defer s.Close()
-	res, err := syncRepo(context.Background(), s, dir)
-	if syncStarted(dir) {
-		s.RecordSync(err)
-	}
-	if err != nil {
-		return err
-	}
-	return o.emit(res, func() {
-		for _, w := range res.Warnings {
-			fmt.Fprintln(os.Stderr, "warning:", w)
-		}
-		pushed := "origin/mini-task-sync is up to date"
-		if res.Pushed {
-			pushed = "pushed " + res.Commit[:7] + " to origin/mini-task-sync"
-		}
-		fmt.Printf("imported %d tasks, %d decisions; %s\n", res.Tasks, res.Decisions, pushed)
 	})
 }

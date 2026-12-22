@@ -20,16 +20,6 @@
           }
         ]
       }
-    ],
-    "Stop": [
-      {
-        "hooks": [
-          {
-            "command": "mini-task sync --quiet || true",
-            "type": "command"
-          }
-        ]
-      }
     ]
   }
 }

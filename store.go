@@ -95,6 +95,9 @@ BEGIN SELECT RAISE(ABORT, 'decisions are never changed: add one that supersedes 
 CREATE TRIGGER decisions_never_go BEFORE DELETE ON decisions
 BEGIN SELECT RAISE(ABORT, 'decisions are never deleted: add one that supersedes it'); END;
 `, memoriesToDecisions},
+	// sync is gone and nothing reads sync_state any more. The table stays:
+	// dropping it would need schema 7, which the mini-task already installed
+	// could not open.
 	{6, `
 -- How syncing went on this machine. Export never reads it, so it stays off the sync branch.
 CREATE TABLE sync_state (

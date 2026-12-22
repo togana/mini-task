@@ -30,7 +30,7 @@ type command struct {
 
 var commands = []command{
 	{"init", "", "create the task database for this project", cmdInit},
-	{"setup", "claude", "install agent hooks (prime at session start, heartbeat while working, sync after each turn)", cmdSetup},
+	{"setup", "claude", "install agent hooks (prime at session start, heartbeat while working)", cmdSetup},
 	{"prime", "", "print the workflow, your claimed tasks and the decisions in effect", cmdPrime},
 	{"create", "<title>", "add a task", cmdCreate},
 	{"show", "<id>", "show one task with its dependencies", cmdShow},
@@ -51,7 +51,6 @@ var commands = []command{
 	{"remember", "<text>", "decide with no task and no required --why", cmdRemember},
 	{"forget", "<key|id>", "retract a decision: adds a line, deletes nothing", cmdForget},
 	{"memories", "", "same as decisions", cmdMemories},
-	{"sync", "", "share tasks and decisions with other machines through git", cmdSync},
 	{"where", "", "show which database and actor are in effect", cmdWhere},
 }
 

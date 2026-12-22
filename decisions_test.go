@@ -330,138 +330,43 @@ const v4Memories = `INSERT INTO memories (ref, key, text, updated_at, deleted_at
 	('mm-gone22', 'tmp', 'scratch', 1800000300, 1800000200)`
 
 func TestMigrateFromSchema4(t *testing.T) {
-	var exports []string
-	for range 2 {
-		path := filepath.Join(t.TempDir(), dbName)
-		writeAt(t, path, 4, v4Memories)
-		s, err := OpenStore(path)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer s.Close()
-		if v := userVersion(t, s); v != schemaVersion {
-			t.Fatalf("user_version = %d, want %d", v, schemaVersion)
-		}
-		fresh, _ := newStore(t)
-		if got, want := schemaOf(t, s), schemaOf(t, fresh); got != want {
-			t.Fatalf("migrated schema differs from a fresh one:\n%s\n---\n%s", got, want)
-		}
-		live, _ := s.Decisions(DecisionFilter{})
-		if len(live) != 2 || live[0].ID != "md-zobtv5" || live[0].Text != "bump the minor version when the schema changes" ||
-			live[1].Key != "build" || live[1].Text != "make all" || !live[1].CreatedAt.Equal(unix(1800000100)) {
-			t.Fatalf("live = %+v, want the two remembered memories", live)
-		}
-		all, _ := s.Decisions(DecisionFilter{All: true})
-		if len(all) != 4 {
-			t.Fatalf("all = %+v, want the forgotten memory and its retraction too", all)
-		}
-		var gone, retraction *Decision
-		for _, d := range all {
-			switch {
-			case d.Key == "tmp":
-				gone = d
-			case d.Kind == kindRetraction:
-				retraction = d
-			}
-		}
-		if gone == nil || gone.Live || retraction == nil || !slices.Equal(retraction.Supersedes, []string{gone.ID}) {
-			t.Fatalf("forgotten memory = %+v, retraction = %+v", gone, retraction)
-		}
-		if again := mustDecide(t, s, DecisionInput{Text: "make build", Key: "build"}); !slices.Equal(again.Supersedes, []string{live[1].ID}) {
-			t.Fatalf("deciding the migrated key again superseded %v, want %s", again.Supersedes, live[1].ID)
-		}
-		tasks, decisions, _ := s.Export()
-		_ = tasks
-		exports = append(exports, string(decisions))
-	}
-	a, b := strings.Split(exports[0], "\n"), strings.Split(exports[1], "\n")
-	if len(a) != 6 || len(b) != 6 {
-		t.Fatalf("exports:\n%s\n%s", exports[0], exports[1])
-	}
-	var same int
-	for _, l := range a {
-		if slices.Contains(b, l) {
-			same++
-		}
-	}
-	if same != 5 {
-		t.Fatalf("two machines migrated the same memories differently:\n%s\n---\n%s", exports[0], exports[1])
-	}
-}
-
-func TestImportBringsOverMemoriesFromAnOldBranch(t *testing.T) {
-	legacy := `{"ref":"mm-zobtv5","key":"","text":"bump the minor version when the schema changes","updated_at":1800000000,"deleted_at":null}
-{"ref":"mm-irlvz5","key":"build","text":"make all","updated_at":1800000100,"deleted_at":null}
-{"ref":"mm-gone22","key":"tmp","text":"scratch","updated_at":1800000300,"deleted_at":1800000200}
-`
-	migrated, _ := newStore(t)
 	path := filepath.Join(t.TempDir(), dbName)
 	writeAt(t, path, 4, v4Memories)
-	m, err := OpenStore(path)
+	s, err := OpenStore(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer m.Close()
-
-	res, err := migrated.Import(nil, nil, []byte(legacy))
-	if err != nil || res.Decisions != 4 || len(res.Warnings) != 0 {
-		t.Fatalf("import of memories.jsonl = %+v, %v; want 4 decision lines", res, err)
+	defer s.Close()
+	if v := userVersion(t, s); v != schemaVersion {
+		t.Fatalf("user_version = %d, want %d", v, schemaVersion)
 	}
-	if got, want := export(t, migrated), export(t, m); got != want {
-		t.Fatalf("memories.jsonl and the schema 4 database became different decisions:\n%s\nwant\n%s", got, want)
+	fresh, _ := newStore(t)
+	if got, want := schemaOf(t, s), schemaOf(t, fresh); got != want {
+		t.Fatalf("migrated schema differs from a fresh one:\n%s\n---\n%s", got, want)
 	}
-	if res, err := migrated.Import(nil, nil, []byte(legacy)); err != nil || res.Decisions != 0 {
-		t.Fatalf("second import = %+v, %v; want nothing new", res, err)
+	live, _ := s.Decisions(DecisionFilter{})
+	if len(live) != 2 || live[0].ID != "md-zobtv5" || live[0].Text != "bump the minor version when the schema changes" ||
+		live[1].Key != "build" || live[1].Text != "make all" || !live[1].CreatedAt.Equal(unix(1800000100)) {
+		t.Fatalf("live = %+v, want the two remembered memories", live)
 	}
-}
-
-func TestImportWarnsWhenTwoMachinesSupersedeTheSameDecision(t *testing.T) {
-	a, _ := newStore(t)
-	b, _ := newStore(t)
-	start := time.Unix(1_800_000_000, 0)
-	clockAt(a, start)
-	d := mustDecide(t, a, DecisionInput{Text: "use sqlite", Why: "simple"})
-	importInto(t, b, a)
-	clockAt(a, start.Add(time.Minute))
-	clockAt(b, start.Add(2*time.Minute))
-	ea := mustDecide(t, a, DecisionInput{Text: "use postgres", Why: "load", Supersedes: []string{d.ID}})
-	eb := mustDecide(t, b, DecisionInput{Text: "use duckdb", Why: "analytics", Supersedes: []string{d.ID}})
-
-	ra := importInto(t, a, b)
-	rb := importInto(t, b, a)
-	for _, res := range []ImportResult{ra, rb} {
-		if res.Decisions != 1 || len(res.Warnings) != 1 {
-			t.Fatalf("import = %+v, want one decision and one warning", res)
-		}
-		w := res.Warnings[0]
-		if !strings.HasPrefix(w, d.ID+" was superseded on more than one machine") || !strings.Contains(w, ea.ID) || !strings.Contains(w, eb.ID) {
-			t.Fatalf("warning %q, want it to name %s, %s and %s", w, d.ID, ea.ID, eb.ID)
+	all, _ := s.Decisions(DecisionFilter{All: true})
+	if len(all) != 4 {
+		t.Fatalf("all = %+v, want the forgotten memory and its retraction too", all)
+	}
+	var gone, retraction *Decision
+	for _, d := range all {
+		switch {
+		case d.Key == "tmp":
+			gone = d
+		case d.Kind == kindRetraction:
+			retraction = d
 		}
 	}
-	if ra.Warnings[0] != rb.Warnings[0] {
-		t.Fatalf("the two machines warn differently:\n%s\n%s", ra.Warnings[0], rb.Warnings[0])
+	if gone == nil || gone.Live || retraction == nil || !slices.Equal(retraction.Supersedes, []string{gone.ID}) {
+		t.Fatalf("forgotten memory = %+v, retraction = %+v", gone, retraction)
 	}
-	if live, _ := a.Decisions(DecisionFilter{}); len(live) != 2 {
-		t.Fatalf("live on a = %s, want both left in effect", decisionIDs(live))
-	}
-	if res := importInto(t, a, b); res.Decisions != 0 || len(res.Warnings) != 0 {
-		t.Fatalf("an import with nothing new = %+v, want no repeated warning", res)
-	}
-
-	settled := mustDecide(t, a, DecisionInput{Text: "use postgres", Why: "duckdb has no server", Supersedes: []string{ea.ID, eb.ID}})
-	if res := importInto(t, b, a); res.Decisions != 1 || len(res.Warnings) != 0 {
-		t.Fatalf("import of the settling decision = %+v, want no warning", res)
-	}
-	if live, _ := b.Decisions(DecisionFilter{}); decisionIDs(live) != settled.ID {
-		t.Fatalf("live on b = %s, want %s", decisionIDs(live), settled.ID)
-	}
-
-	retracted := mustDecide(t, a, DecisionInput{Text: "keep one table", Why: "w"})
-	importInto(t, b, a)
-	a.Forget(retracted.ID, "w1", "")
-	mustDecide(t, b, DecisionInput{Text: "two tables", Why: "w", Supersedes: []string{retracted.ID}})
-	if res := importInto(t, a, b); len(res.Warnings) != 0 {
-		t.Fatalf("a retraction and a decision on one = %v, want no warning: only one is in effect", res.Warnings)
+	if again := mustDecide(t, s, DecisionInput{Text: "make build", Key: "build"}); !slices.Equal(again.Supersedes, []string{live[1].ID}) {
+		t.Fatalf("deciding the migrated key again superseded %v, want %s", again.Supersedes, live[1].ID)
 	}
 }
 
@@ -573,27 +478,12 @@ func TestReportIsHeadedByTheRepositoryNotTheWorktree(t *testing.T) {
 	}
 }
 
-func TestAMemoryForgottenOnOneMachineOnlyStillConverges(t *testing.T) {
-	kept := `{"ref":"mm-zobtv5","key":"","text":"t","updated_at":1800000000,"deleted_at":null}` + "\n"
-	forgotten := `{"ref":"mm-zobtv5","key":"","text":"t","updated_at":1800000100,"deleted_at":1800000100}` + "\n"
-	a, _ := newStore(t)
-	b, _ := newStore(t)
-	if _, err := a.Import(nil, nil, []byte(kept)); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := b.Import(nil, nil, []byte(forgotten)); err != nil {
-		t.Fatal(err)
-	}
-	importInto(t, a, b)
-	importInto(t, b, a)
-	requireSame(t, a, b)
-}
-
 func TestMarkdownLeavesOutTheMemoryADecisionCameFrom(t *testing.T) {
 	s, dir := storeIn(t)
-	if _, err := s.Import(nil, nil, []byte(`{"ref":"mm-zobtv5","key":"","text":"bump the minor version","updated_at":`+
-		fmt.Sprint(time.Now().Unix())+`,"deleted_at":null}`+"\n")); err != nil {
-		t.Fatal(err)
+	for _, r := range legacyDecisions(memoryRecord{Ref: "mm-zobtv5", Text: "bump the minor version", UpdatedAt: time.Now().Unix()}) {
+		if _, err := insertDecision(s.db, r); err != nil {
+			t.Fatal(err)
+		}
 	}
 	is := mustCreate(t, s, "task", 2)
 	mustDecide(t, s, DecisionInput{Text: "keep it", Why: "w", Task: is.ID, Evidence: "memory mm-zobtv5 said so"})

@@ -7,7 +7,6 @@ import (
 	"encoding/base32"
 	"errors"
 	"fmt"
-	"maps"
 	"slices"
 	"strconv"
 	"strings"
@@ -41,7 +40,7 @@ type Decision struct {
 	CreatedAt    time.Time `json:"created_at"`
 }
 
-// decisionRecord is a decision as it travels between machines.
+// decisionRecord is a decision as it is written to the database.
 type decisionRecord struct {
 	Ref        string   `json:"ref"`
 	Kind       string   `json:"kind"`
@@ -70,15 +69,20 @@ func hashRef(prefix string, parts ...string) string {
 	return prefix + strings.ToLower(base32.StdEncoding.EncodeToString(sum[:])[:6])
 }
 
-// legacyDecisions turns a memory from schema 4 or a memories.jsonl into
-// decision rows. Every machine must turn the same memory into the same rows,
-// or the next sync would carry each memory twice; and one ref must never
-// stand for two different rows, which no sync could reconcile, since
-// decisions are never changed. A live memory without a key never changes, so
-// its id carries over. Forgetting moves its time, and a keyed one kept its id
-// across rewrites, so those take their id from the content: a machine that
-// had not caught up then adds a second decision, which shows as such (two
-// live under one key) instead of the machines disagreeing forever.
+// memoryRecord is a row of the memories table that schema 4 had; it is only
+// read, to bring those memories over into the decision log.
+type memoryRecord struct {
+	Ref       string
+	Key       string
+	Text      string
+	UpdatedAt int64
+	DeletedAt *int64
+}
+
+// legacyDecisions turns a memory from schema 4 into decision rows. A live
+// memory without a key never changed, so its id carries over. Forgetting moved
+// its time, and a keyed one kept its id across rewrites, so those take their
+// id from the content.
 func legacyDecisions(m memoryRecord) []decisionRecord {
 	at := m.UpdatedAt
 	if m.DeletedAt != nil {
@@ -107,6 +111,13 @@ const memoryEvidence = "memory "
 func fromMemory(evidence string) bool {
 	ref, ok := strings.CutPrefix(evidence, memoryEvidence)
 	return ok && strings.HasPrefix(ref, "mm-") && !strings.ContainsAny(ref, " \t\n")
+}
+
+func optInt(n sql.NullInt64) *int64 {
+	if !n.Valid {
+		return nil
+	}
+	return &n.Int64
 }
 
 func memoriesToDecisions(tx *sql.Tx) error {
@@ -423,97 +434,3 @@ func (s *Store) Log(since time.Time, tasks []string) ([]LogEntry, error) {
 }
 
 func placeholders(n int) string { return strings.Repeat(", ?", n)[2:] }
-
-func readDecisionRecords(q dbtx) ([]versioned[decisionRecord], error) {
-	ds, err := queryDecisions(q, "1 = 1")
-	if err != nil {
-		return nil, err
-	}
-	out := make([]versioned[decisionRecord], 0, len(ds))
-	for _, d := range ds {
-		r := decisionRecord{Ref: d.ID, Kind: d.Kind, Text: d.Text, Why: d.Why, Task: d.Task, Evidence: d.Evidence,
-			Key: d.Key, Supersedes: append([]string{}, d.Supersedes...), Actor: d.Actor, CreatedAt: d.CreatedAt.Unix()}
-		out = append(out, versioned[decisionRecord]{r, canonical(r), r.CreatedAt})
-	}
-	slices.SortFunc(out, func(a, b versioned[decisionRecord]) int { return cmp.Compare(a.rec.Ref, b.rec.Ref) })
-	return out, nil
-}
-
-func decisionForks(q dbtx, added map[string]bool) ([]string, error) {
-	live, err := queryDecisions(q, liveDecision)
-	if err != nil {
-		return nil, err
-	}
-	isLive := map[string]bool{}
-	for _, d := range live {
-		isLive[d.ID] = true
-	}
-	_, back, err := supersedeEdges(q)
-	if err != nil {
-		return nil, err
-	}
-	heads := func(from string) []string {
-		var out []string
-		seen := map[string]bool{}
-		var walk func(string)
-		walk = func(n string) {
-			if seen[n] {
-				return
-			}
-			seen[n] = true
-			if isLive[n] {
-				out = append(out, n)
-			}
-			for _, m := range back[n] {
-				walk(m)
-			}
-		}
-		walk(from)
-		return out
-	}
-	involves := func(refs []string) bool {
-		return slices.ContainsFunc(refs, func(r string) bool { return added[r] })
-	}
-	var warnings []string
-	reported := map[string]bool{}
-	for _, t := range slices.Sorted(maps.Keys(back)) {
-		if len(back[t]) < 2 {
-			continue
-		}
-		var hs []string
-		for _, b := range back[t] {
-			hs = append(hs, heads(b)...)
-		}
-		slices.Sort(hs)
-		hs = slices.Compact(hs)
-		if len(hs) < 2 || !involves(append(slices.Clone(back[t]), hs...)) {
-			continue
-		}
-		reported[strings.Join(hs, " ")] = true
-		warnings = append(warnings, fmt.Sprintf("%s was superseded on more than one machine, so %s are all in effect; settle it with 'mini-task decide \"...\" --why \"...\"%s'",
-			t, strings.Join(hs, ", "), supersedesFlags(hs)))
-	}
-	byKey := map[string][]string{}
-	for _, d := range live {
-		if d.Key != "" {
-			byKey[d.Key] = append(byKey[d.Key], d.ID)
-		}
-	}
-	for _, k := range slices.Sorted(maps.Keys(byKey)) {
-		hs := slices.Sorted(slices.Values(byKey[k]))
-		if len(hs) < 2 || reported[strings.Join(hs, " ")] || !involves(hs) {
-			continue
-		}
-		warnings = append(warnings, fmt.Sprintf("%s are all in effect under the key %q; settle it with 'mini-task decide \"...\" --why \"...\" --key %s'",
-			strings.Join(hs, ", "), k, k))
-	}
-	return warnings, nil
-}
-
-func supersedesFlags(refs []string) string {
-	var b strings.Builder
-	for _, r := range refs {
-		b.WriteString(" --supersedes " + r)
-	}
-	return b.String()
-}

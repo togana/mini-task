@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -351,13 +352,13 @@ func TestSetupClaudeKeepsSettingsAndIsIdempotent(t *testing.T) {
 	os.MkdirAll(filepath.Dir(path), 0o755)
 	os.WriteFile(path, []byte(`{"permissions":{"allow":["Bash(ls:*)"]},"hooks":{"PostToolUse":[{"matcher":"Edit","hooks":[{"type":"command","command":"gofmt -l ."}]}]}}`), 0o644)
 
-	added, err := setupClaude(path)
-	if err != nil || len(added) != 3 {
-		t.Fatalf("first run added %v, %v; want 3 hooks", added, err)
+	added, removed, err := setupClaude(path)
+	if err != nil || len(added) != 2 || len(removed) != 0 {
+		t.Fatalf("first run added %v, removed %v, %v; want 2 hooks added", added, removed, err)
 	}
-	again, err := setupClaude(path)
-	if err != nil || len(again) != 0 {
-		t.Fatalf("second run added %v, %v; want nothing", again, err)
+	again, removed, err := setupClaude(path)
+	if err != nil || len(again) != 0 || len(removed) != 0 {
+		t.Fatalf("second run added %v, removed %v, %v; want nothing", again, removed, err)
 	}
 	data, _ := os.ReadFile(path)
 	var cfg struct {
@@ -379,17 +380,71 @@ func TestSetupClaudeKeepsSettingsAndIsIdempotent(t *testing.T) {
 	if got := cfg.Hooks["SessionStart"][0].Hooks[0].Command; got != primeHook {
 		t.Fatalf("SessionStart hook = %q", got)
 	}
-	if got := cfg.Hooks["Stop"][0].Hooks[0].Command; got != syncHook {
-		t.Fatalf("Stop hook = %q", got)
+	if _, ok := cfg.Hooks["Stop"]; ok {
+		t.Fatalf("setup wrote a Stop hook: %s", data)
 	}
 
 	bad := filepath.Join(t.TempDir(), "settings.json")
 	os.WriteFile(bad, []byte("{not json"), 0o644)
-	if _, err := setupClaude(bad); err == nil {
+	if _, _, err := setupClaude(bad); err == nil {
 		t.Fatal("invalid settings file was overwritten")
 	}
 	if data, _ := os.ReadFile(bad); string(data) != "{not json" {
 		t.Fatal("invalid settings file was modified")
+	}
+}
+
+func TestSetupClaudeTakesOutTheSyncHookOnly(t *testing.T) {
+	path := filepath.Join(t.TempDir(), ".claude", "settings.json")
+	os.MkdirAll(filepath.Dir(path), 0o755)
+	cmd := func(c string) string { return `{"type":"command","command":"` + c + `"}` }
+	os.WriteFile(path, []byte(`{"hooks":{
+		"SessionStart":[{"hooks":[`+cmd(primeHook)+`]}],
+		"PostToolUse":[{"matcher":"*","hooks":[`+cmd("mini-task heartbeat --quiet")+`]}],
+		"Stop":[
+			{"hooks":[`+cmd(oldSyncHook)+`]},
+			{"hooks":[`+cmd(oldSyncHook)+`,`+cmd("say done")+`]},
+			{"matcher":"x","hooks":[`+cmd("mini-task sync")+`]}
+		]}}`), 0o644)
+
+	added, removed, err := setupClaude(path)
+	if err != nil || len(added) != 0 || !slices.Equal(removed, []string{"Stop: " + oldSyncHook}) {
+		t.Fatalf("setup added %v, removed %v, %v; want only the sync hook removed", added, removed, err)
+	}
+	data, _ := os.ReadFile(path)
+	var cfg struct {
+		Hooks map[string][]struct {
+			Matcher string `json:"matcher"`
+			Hooks   []struct{ Command string }
+		} `json:"hooks"`
+	}
+	if err := json.Unmarshal(data, &cfg); err != nil {
+		t.Fatal(err)
+	}
+	stop := cfg.Hooks["Stop"]
+	if len(stop) != 2 || len(stop[0].Hooks) != 1 || stop[0].Hooks[0].Command != "say done" ||
+		stop[1].Matcher != "x" || stop[1].Hooks[0].Command != "mini-task sync" {
+		t.Fatalf("Stop after setup = %+v; want the other hooks kept as they were", stop)
+	}
+	if len(cfg.Hooks["SessionStart"]) != 1 || len(cfg.Hooks["PostToolUse"]) != 1 {
+		t.Fatalf("setup touched other events: %s", data)
+	}
+	if again, removed, err := setupClaude(path); err != nil || len(again) != 0 || len(removed) != 0 {
+		t.Fatalf("second run added %v, removed %v, %v; want nothing", again, removed, err)
+	}
+	if after, _ := os.ReadFile(path); string(after) != string(data) {
+		t.Fatalf("second run rewrote the file:\n%s\nwas\n%s", after, data)
+	}
+
+	only := filepath.Join(t.TempDir(), "settings.json")
+	os.WriteFile(only, []byte(`{"hooks":{"SessionStart":[{"hooks":[`+cmd(primeHook)+`]}],
+		"PostToolUse":[{"matcher":"*","hooks":[`+cmd("mini-task heartbeat --quiet")+`]}],
+		"Stop":[{"hooks":[`+cmd(oldSyncHook)+`]}]}}`), 0o644)
+	if _, _, err := setupClaude(only); err != nil {
+		t.Fatal(err)
+	}
+	if data, _ := os.ReadFile(only); strings.Contains(string(data), "Stop") {
+		t.Fatalf("an empty Stop was left behind: %s", data)
 	}
 }
 
