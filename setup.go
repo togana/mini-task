@@ -115,13 +115,13 @@ func cmdSetup(args []string) error {
 		return err
 	}
 	path := filepath.Join(root, ".claude", "settings.json")
-	added, err := setupClaude(path)
+	added, removed, err := setupClaude(path)
 	if err != nil {
 		return err
 	}
-	out := map[string]any{"settings": path, "added": added}
+	out := map[string]any{"settings": path, "added": added, "removed": removed}
 	return o.emit(out, func() {
-		if len(added) == 0 {
+		if len(added) == 0 && len(removed) == 0 {
 			fmt.Println("hooks already installed:", path)
 			return
 		}
@@ -129,29 +129,31 @@ func cmdSetup(args []string) error {
 		for _, a := range added {
 			fmt.Println("  added hook:", a)
 		}
+		for _, r := range removed {
+			fmt.Println("  removed hook:", r)
+		}
 	})
 }
 
-func setupClaude(path string) ([]string, error) {
+func setupClaude(path string) (added, removed []string, err error) {
 	cfg := map[string]any{}
 	data, err := os.ReadFile(path)
 	switch {
 	case errors.Is(err, os.ErrNotExist):
 	case err != nil:
-		return nil, err
+		return nil, nil, err
 	case len(strings.TrimSpace(string(data))) > 0:
 		if err := json.Unmarshal(data, &cfg); err != nil {
-			return nil, fmt.Errorf("%s is not valid JSON, leaving it untouched: %w", path, err)
+			return nil, nil, fmt.Errorf("%s is not valid JSON, leaving it untouched: %w", path, err)
 		}
 	}
 	hooks, ok := cfg["hooks"].(map[string]any)
 	if !ok {
 		if cfg["hooks"] != nil {
-			return nil, fmt.Errorf("%s: \"hooks\" is not an object, leaving the file untouched", path)
+			return nil, nil, fmt.Errorf("%s: \"hooks\" is not an object, leaving the file untouched", path)
 		}
 		hooks = map[string]any{}
 	}
-	var added []string
 	add := func(event, matcher, command string) {
 		entries, _ := hooks[event].([]any)
 		if hasHookCommand(entries, command) {
@@ -166,26 +168,70 @@ func setupClaude(path string) ([]string, error) {
 	}
 	add("SessionStart", "", primeHook)
 	add("PostToolUse", "*", "mini-task heartbeat --quiet")
-	add("Stop", "", syncHook)
-	if len(added) == 0 {
-		return nil, nil
+	if removeHookCommand(hooks, "Stop", oldSyncHook) {
+		removed = append(removed, "Stop: "+oldSyncHook)
+	}
+	if len(added) == 0 && len(removed) == 0 {
+		return nil, nil, nil
 	}
 	cfg["hooks"] = hooks
 	buf, err := json.MarshalIndent(cfg, "", "  ")
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return added, os.WriteFile(path, append(buf, '\n'), 0o644)
+	return added, removed, os.WriteFile(path, append(buf, '\n'), 0o644)
 }
 
 const primeHook = "mini-task prime --hook"
 
-// A Stop hook that exits 2 keeps the agent from stopping, and a mini-task
-// older than sync answers an unknown command with exit 2.
-const syncHook = "mini-task sync --quiet || true"
+// oldSyncHook is the Stop hook that setup wrote while mini-task had sync.
+// setup takes it out again, and nothing else, so hooks someone added stay.
+const oldSyncHook = "mini-task sync --quiet || true"
+
+// removeHookCommand takes every hook running command out of event, then the
+// entries and the event that this leaves empty, and says whether it found one.
+func removeHookCommand(hooks map[string]any, event, command string) bool {
+	entries, ok := hooks[event].([]any)
+	if !ok {
+		return false
+	}
+	found := false
+	var keep []any
+	for _, e := range entries {
+		entry, isEntry := e.(map[string]any)
+		inner, isList := entry["hooks"].([]any)
+		if !isEntry || !isList {
+			keep = append(keep, e)
+			continue
+		}
+		var rest []any
+		for _, h := range inner {
+			if hook, _ := h.(map[string]any); hook["command"] == command {
+				found = true
+				continue
+			}
+			rest = append(rest, h)
+		}
+		switch {
+		case len(rest) == len(inner):
+			keep = append(keep, e)
+		case len(rest) > 0:
+			entry["hooks"] = rest
+			keep = append(keep, entry)
+		}
+	}
+	switch {
+	case !found:
+	case len(keep) == 0:
+		delete(hooks, event)
+	default:
+		hooks[event] = keep
+	}
+	return found
+}
 
 func hasHookCommand(entries []any, command string) bool {
 	for _, e := range entries {
