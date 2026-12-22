@@ -676,3 +676,54 @@ func TestMigrateFromSchema2(t *testing.T) {
 		t.Fatalf("refs after reopening = %s", ids(all))
 	}
 }
+
+// A sync from a version before this one left claims of other machines in the
+// database as tasks in progress with no lease. This machine never takes them.
+func TestAClaimWithNoLeaseIsNotYours(t *testing.T) {
+	const actor = "mini-task"
+	s, _ := newStore(t)
+	closed := mustCreate(t, s, "closed with --force", 2)
+	released := mustCreate(t, s, "released with --force", 2)
+	kept := mustCreate(t, s, "kept", 2)
+	for _, is := range []*Issue{closed, released, kept} {
+		if _, err := s.Claim(is.ID, actor, ttl); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := s.db.Exec("UPDATE issues SET lease_expires_at = NULL, lease_ttl = NULL"); err != nil {
+		t.Fatal(err)
+	}
+
+	if held, err := s.Heartbeat(actor, "", 0); err != nil || len(held) != 0 {
+		t.Fatalf("bulk heartbeat = %v, %v; want nothing held", ids(held), err)
+	}
+	if _, err := s.Heartbeat(actor, kept.ID, 0); err == nil || !strings.Contains(err.Error(), "another machine") {
+		t.Fatalf("heartbeat %s: err = %v, want claimed on another machine", kept.ID, err)
+	}
+	if mine, _ := s.List(ListFilter{Status: statusInProgress, Assignee: actor, Leased: true}); len(mine) != 0 {
+		t.Fatalf("lists %s as its own claims", ids(mine))
+	}
+	clockAt(s, time.Now().Add(24*time.Hour))
+	if rs, err := s.Reclaim(grace); err != nil || len(rs) != 0 {
+		t.Fatalf("reclaimed %+v, %v; want nothing", rs, err)
+	}
+	if next, _, _ := s.ClaimNext("w2", ttl, grace); next != nil {
+		t.Fatalf("w2 claimed %s", next.ID)
+	}
+
+	if _, _, err := s.CloseIssue(closed.ID, actor, "done", false); err == nil || !strings.Contains(err.Error(), "--force") {
+		t.Fatalf("close without --force: err = %v", err)
+	}
+	if _, err := s.Release(released.ID, actor, false); err == nil || !strings.Contains(err.Error(), "--force") {
+		t.Fatalf("release without --force: err = %v", err)
+	}
+	if _, _, err := s.CloseIssue(closed.ID, actor, "done", true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Release(released.ID, actor, true); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := s.Get(kept.ID); got.Status != statusInProgress || got.Assignee != actor {
+		t.Fatalf("%s = %+v, want still in progress", kept.ID, got)
+	}
+}

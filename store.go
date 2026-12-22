@@ -82,7 +82,7 @@ CREATE TABLE decisions (
 CREATE INDEX decisions_task ON decisions (task, created_at);
 CREATE INDEX decisions_key ON decisions (key) WHERE key <> '';
 
--- target is a ref, not a row id: a decision can arrive by sync before the one it supersedes.
+-- target is a ref, not a row id.
 CREATE TABLE supersedes (
 	decision_id INTEGER NOT NULL REFERENCES decisions (id),
 	target      TEXT NOT NULL,
@@ -95,11 +95,10 @@ BEGIN SELECT RAISE(ABORT, 'decisions are never changed: add one that supersedes 
 CREATE TRIGGER decisions_never_go BEFORE DELETE ON decisions
 BEGIN SELECT RAISE(ABORT, 'decisions are never deleted: add one that supersedes it'); END;
 `, memoriesToDecisions},
-	// sync is gone and nothing reads sync_state any more. The table stays:
-	// dropping it would need schema 7, which the mini-task already installed
-	// could not open.
+	// The table stays although nothing reads it: dropping it would need
+	// schema 7, which the mini-task already installed could not open.
 	{6, `
--- How syncing went on this machine. Export never reads it, so it stays off the sync branch.
+-- How syncing went on this machine (sync is gone; nothing reads it now).
 CREATE TABLE sync_state (
 	id            INTEGER PRIMARY KEY CHECK (id = 1),
 	attempted_at  INTEGER NOT NULL,
