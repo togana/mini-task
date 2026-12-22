@@ -1,5 +1,9 @@
 # Changelog
 
+## [v0.5.0](https://github.com/togana/mini-task/compare/v0.4.0...v0.5.0) - 2026-12-22
+
+- feat: タスクと決定ログを git のブランチで共有する sync をなくす by @togana in https://github.com/togana/mini-task/pull/21
+
 ## [v0.4.0](https://github.com/togana/mini-task/compare/v0.3.1...v0.4.0) - 2026-12-20
 
 - refactor(report): 節を表にし、決定ログまわりの重複とコメントを消す by @togana in https://github.com/togana/mini-task/pull/18
