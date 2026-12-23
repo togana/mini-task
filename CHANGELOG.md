@@ -1,5 +1,9 @@
 # Changelog
 
+## [v0.5.2](https://github.com/togana/mini-task/compare/v0.5.1...v0.5.2) - 2026-12-23
+
+- feat: setup claude に --scope local を足し、フックをコミットせずに入れられるようにする by @togana in https://github.com/togana/mini-task/pull/25
+
 ## [v0.5.1](https://github.com/togana/mini-task/compare/v0.5.0...v0.5.1) - 2026-12-22
 
 - feat: PR に経緯を貼る前に秘密を伏せるよう、prime で案内する by @togana in https://github.com/togana/mini-task/pull/23
