@@ -34,6 +34,17 @@ mini-task setup claude    # Claude Code のフックを .claude/settings.json �
 `AGENTS.md` と `.claude/settings.json` は実行した worktree に書かれます。
 他の worktree でも効かせるにはコミットしてください。DB（`.mini-task/`）は自動で git の管理外になります。
 
+フックを自分だけで使い、コミットしない時は、`--scope local` を付けます。
+
+```bash
+mini-task setup claude --scope local
+```
+
+どの worktree で実行しても、元のチェックアウトの `.claude/settings.local.json` に書きます。
+Claude Code はどの worktree でもこのファイルを読むので、コミットしなくても全部の worktree で効きます。
+git の管理外になっていなければ、`.git/info/exclude` に足します。
+`.claude/settings.json` にもう入っているフックは外しません。両方にあっても、Claude Code は同じフックを 1 回しか走らせません。
+
 `setup claude` が入れるフックは 2 つです。
 
 | タイミング | コマンド | 役割 |
