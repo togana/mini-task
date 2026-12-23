@@ -30,7 +30,7 @@ type command struct {
 
 var commands = []command{
 	{"init", "", "create the task database for this project", cmdInit},
-	{"setup", "claude", "install agent hooks (prime at session start, heartbeat while working)", cmdSetup},
+	{"setup", "claude", "install agent hooks (prime at session start, heartbeat while working; --scope local: do not commit them)", cmdSetup},
 	{"prime", "", "print the workflow, your claimed tasks and the decisions in effect", cmdPrime},
 	{"create", "<title>", "add a task", cmdCreate},
 	{"show", "<id>", "show one task with its dependencies", cmdShow},
@@ -188,6 +188,14 @@ func worktreeRoot() (string, error) {
 		return top, nil
 	}
 	return os.Getwd()
+}
+
+// mainRoot is the root of the main checkout, whichever worktree this runs in.
+func mainRoot() (string, error) {
+	if common, ok := gitOutput("rev-parse", "--path-format=absolute", "--git-common-dir"); ok && filepath.Base(common) == ".git" {
+		return filepath.Dir(common), nil
+	}
+	return worktreeRoot()
 }
 
 // dataDir is where the database lives. All worktrees of a repository resolve

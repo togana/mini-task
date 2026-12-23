@@ -51,10 +51,7 @@ func (s *Store) Report(since time.Time) (*Report, error) {
 // repoName names the repository, not the worktree, so that reports from
 // several repositories can be told apart once joined.
 func repoName() string {
-	if common, ok := gitOutput("rev-parse", "--path-format=absolute", "--git-common-dir"); ok && filepath.Base(common) == ".git" {
-		return filepath.Base(filepath.Dir(common))
-	}
-	if root, err := worktreeRoot(); err == nil {
+	if root, err := mainRoot(); err == nil {
 		return filepath.Base(root)
 	}
 	return "mini-task"

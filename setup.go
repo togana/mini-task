@@ -103,6 +103,8 @@ func writeAgentsSection(path string) error {
 
 func cmdSetup(args []string) error {
 	o := newOpts("setup", "claude")
+	var scope string
+	o.fs.StringVar(&scope, "scope", "project", "where the hooks go: project (.claude/settings.json, to commit) or local (.claude/settings.local.json of the main checkout, for you alone)")
 	pos, err := o.parse(args)
 	if err != nil {
 		return err
@@ -110,11 +112,18 @@ func cmdSetup(args []string) error {
 	if len(pos) != 1 || pos[0] != "claude" {
 		return o.fail("expected: claude")
 	}
-	root, err := worktreeRoot()
+	if scope != "project" && scope != "local" {
+		return o.fail("--scope must be project or local, not %q", scope)
+	}
+	path, err := claudeSettings(scope)
 	if err != nil {
 		return err
 	}
-	path := filepath.Join(root, ".claude", "settings.json")
+	if scope == "local" {
+		if err := ignoreLocalSettings(filepath.Dir(filepath.Dir(path))); err != nil {
+			return err
+		}
+	}
 	added, removed, err := setupClaude(path)
 	if err != nil {
 		return err
@@ -133,6 +142,44 @@ func cmdSetup(args []string) error {
 			fmt.Println("  removed hook:", r)
 		}
 	})
+}
+
+// claudeSettings is the settings file for a scope. Claude Code reads the local
+// settings of the main checkout in every worktree, so local goes there: in a
+// worktree the file would reach no other one, and go away with it.
+func claudeSettings(scope string) (string, error) {
+	if scope == "local" {
+		root, err := mainRoot()
+		return filepath.Join(root, localSettings), err
+	}
+	root, err := worktreeRoot()
+	return filepath.Join(root, ".claude", "settings.json"), err
+}
+
+var localSettings = filepath.Join(".claude", "settings.local.json")
+
+// ignoreLocalSettings keeps the local settings out of git without a change to
+// commit. Claude Code does this only for a file it created itself.
+func ignoreLocalSettings(root string) error {
+	exclude, ok := gitOutput("-C", root, "rev-parse", "--path-format=absolute", "--git-path", "info/exclude")
+	if !ok {
+		return nil // not a git repository
+	}
+	if _, ignored := gitOutput("-C", root, "check-ignore", "--no-index", localSettings); ignored {
+		return nil
+	}
+	old, err := os.ReadFile(exclude)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	text := string(old)
+	if text != "" && !strings.HasSuffix(text, "\n") {
+		text += "\n"
+	}
+	if err := os.MkdirAll(filepath.Dir(exclude), 0o755); err != nil {
+		return err
+	}
+	return os.WriteFile(exclude, []byte(text+"**/.claude/settings.local.json\n"), 0o644)
 }
 
 func setupClaude(path string) (added, removed []string, err error) {

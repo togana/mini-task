@@ -45,4 +45,6 @@ func isolateGit(t *testing.T) {
 	}
 	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
 	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	// git reads $XDG_CONFIG_HOME/git/ignore even without a global config.
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 }
