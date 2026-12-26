@@ -1,5 +1,10 @@
 # Changelog
 
+## [v0.5.3](https://github.com/togana/mini-task/compare/v0.5.2...v0.5.3) - 2026-12-26
+
+- chore: mini-task のフックを、コミットしない settings.local.json に移す by @togana in https://github.com/togana/mini-task/pull/27
+- ci: bump the actions group with 2 updates by @dependabot[bot] in https://github.com/togana/mini-task/pull/29
+
 ## [v0.5.2](https://github.com/togana/mini-task/compare/v0.5.1...v0.5.2) - 2026-12-23
 
 - feat: setup claude に --scope local を足し、フックをコミットせずに入れられるようにする by @togana in https://github.com/togana/mini-task/pull/25
