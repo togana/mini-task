@@ -1,5 +1,9 @@
 # Changelog
 
+## [v0.5.4](https://github.com/togana/mini-task/compare/v0.5.3...v0.5.4) - 2027-01-02
+
+- ci: bump jdx/mise-action from 5.6.2 to 5.8.0 in the actions group by @dependabot[bot] in https://github.com/togana/mini-task/pull/30
+
 ## [v0.5.3](https://github.com/togana/mini-task/compare/v0.5.2...v0.5.3) - 2027-01-01
 
 - chore: mini-task のフックを、コミットしない settings.local.json に移す by @togana in https://github.com/togana/mini-task/pull/27
